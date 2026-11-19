@@ -410,12 +410,22 @@ struct ContentView: View {
         maScrollRevH = s.scrollReverseHorizontal
         maScrollTrackpad = s.scrollAffectsTrackpad
         // 存档里的预设名若与当前参数对不上（例如用户是手调过的），显示「自定义」。
-        let matched = MouseAssistEngine.strategyPresets.first {
+        maStrategy = Self.derivedStrategyName(for: s)
+    }
+
+    /// 由参数反推该叫什么名字。
+    ///
+    /// 存档里的 `activeStrategyName` 只是个标签，可能早就和实际参数脱节
+    /// （例：名字还写着「轨迹球 · 均衡」= 400，而用户已手调成 340）。
+    /// 载入与保存必须用**同一套推导**，否则载入时算出「自定义」、保存时
+    /// 拿它跟存档里的旧名字比 —— 每次打开面板都会被判成"有变更"，
+    /// 白写一次 HID 参数（正是幂等保护想避免的事）。
+    private static func derivedStrategyName(for s: MouseAssistEngine.PointerSnapshot) -> String {
+        MouseAssistEngine.strategyPresets.first {
             $0.name == s.strategyName
                 && abs($0.sensitivity - s.sensitivity) < 0.5
                 && abs($0.acceleration - s.acceleration) < 0.001
-        }
-        maStrategy = matched?.name ?? L("自定义")
+        }?.name ?? L("自定义")
     }
 
     private func pushPointerSnapshot() {
@@ -434,7 +444,7 @@ struct ContentView: View {
                 || maScrollRevV != cur.scrollReverseVertical
                 || maScrollRevH != cur.scrollReverseHorizontal
                 || maScrollTrackpad != cur.scrollAffectsTrackpad
-                || maStrategy != cur.strategyName else { return }
+                || maStrategy != Self.derivedStrategyName(for: cur) else { return }
         MouseAssistEngine.shared.updatePointer(.init(
             sensitivity: maSensitivity,
             acceleration: maAcceleration,
