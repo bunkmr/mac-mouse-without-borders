@@ -343,7 +343,7 @@ struct ContentView: View {
             if maScrollEnabled {
                 row(L("速度")) {
                     HStack(spacing: 8) {
-                        Slider(value: $maScrollSpeed, in: 0.2...3.0, step: 0.1)
+                        Slider(value: $maScrollSpeed, in: 0.2...6.0, step: 0.1)
                         Text(String(format: "%.1f×", maScrollSpeed))
                             .monospacedDigit().frame(width: 46, alignment: .trailing)
                     }

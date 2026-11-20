@@ -416,27 +416,19 @@ final class ButtonEngine {
             return Unmanaged.passUnretained(event)
         }
 
-        let speed = min(max(settings.scrollSpeed, 0.2), 3.0)
+        let speed = min(max(settings.scrollSpeed, 0.2), 6.0)
         let dirY = settings.scrollReverseVertical ? -1.0 : 1.0
         let dirX = settings.scrollReverseHorizontal ? -1.0 : 1.0
 
-        var adjusted = false
         var detail = ""
-
-        if let baseY = baseScrollDelta(event, axis: .vertical) {
-            let scaled = baseY * speed * dirY
-            writeScroll(event, axis: .vertical, scaled: scaled, continuous: continuous)
-            adjusted = adjusted || scaled != baseY
-            detail += "V:\(String(format: "%.3f", baseY))→\(String(format: "%.3f", scaled)) "
+        if let d = applyScroll(event, axis: .vertical, gain: speed * dirY, continuous: continuous) {
+            detail += "V:" + d + " "
         }
-        if let baseX = baseScrollDelta(event, axis: .horizontal) {
-            let scaled = baseX * speed * dirX
-            writeScroll(event, axis: .horizontal, scaled: scaled, continuous: continuous)
-            adjusted = adjusted || scaled != baseX
-            detail += "H:\(String(format: "%.3f", baseX))→\(String(format: "%.3f", scaled)) "
+        if let d = applyScroll(event, axis: .horizontal, gain: speed * dirX, continuous: continuous) {
+            detail += "H:" + d + " "
         }
 
-        if adjusted, let notify = onScrollAdjusted {
+        if !detail.isEmpty, let notify = onScrollAdjusted {
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastScrollNotify > 0.5 {
                 lastScrollNotify = now
@@ -447,9 +439,21 @@ final class ButtonEngine {
         return Unmanaged.passUnretained(event)
     }
 
-    /// 取该轴的原始位移。基准优先 16.16 定点（外接滚轮一定有此字段且精度最高），
-    /// 其次 point delta，最后才是行 delta。三者都可能为 0（纯水平滚动时垂直轴为 0）。
-    private func baseScrollDelta(_ event: CGEvent, axis: ScrollAxis) -> Double? {
+    /// 按轴改写一个滚轮事件。返回诊断串（没改动就返回 nil）。
+    ///
+    /// ★★ 三套 delta 必须**各按自己的单位**缩放，不能拿一个数往三个字段里灌。
+    ///
+    /// 旧实现取「优先 fixedPt」的单一基准（单位=点），再把这个值同时写进
+    /// point / fixedPt / **DeltaAxis1**。而 `DeltaAxis1` 的单位是**行**：
+    /// 一个刻度原本是 1 行 / 约 3 点，写回去就变成「3 行」，等于凭空放大 3 倍，
+    /// 且倍数取决于设备的「点/行」比例 —— 换一只滚轮手感就变了。
+    /// 更糟的是慢速档（0.5×）：点值 1.5 取整成 1 行，行值也被取整成 1，
+    /// 两个字段的语义彻底脱钩。
+    ///
+    /// 现在的做法：三个字段各自 `原值 × gain`，行字段额外过整数累积器
+    /// （离散轮不能出现小数行，否则被截断成 0，用户会以为「调慢后滚轮坏了」）。
+    private func applyScroll(_ event: CGEvent, axis: ScrollAxis,
+                             gain: Double, continuous: Bool) -> String? {
         let fpField: CGEventField = axis == .vertical
             ? .scrollWheelEventFixedPtDeltaAxis1 : .scrollWheelEventFixedPtDeltaAxis2
         let ptField: CGEventField = axis == .vertical
@@ -457,42 +461,34 @@ final class ButtonEngine {
         let lineField: CGEventField = axis == .vertical
             ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2
 
-        let fp = event.getIntegerValueField(fpField)
-        if fp != 0 { return Double(fp) / 65536.0 }
-        let pt = event.getIntegerValueField(ptField)
-        if pt != 0 { return Double(pt) }
-        let line = event.getIntegerValueField(lineField)
-        if line != 0 { return Double(line) }
-        return nil
-    }
+        let fpIn = Double(event.getIntegerValueField(fpField)) / 65536.0
+        let ptIn = Double(event.getIntegerValueField(ptField))
+        let lineIn = Double(event.getIntegerValueField(lineField))
+        guard fpIn != 0 || ptIn != 0 || lineIn != 0 else { return nil }
 
-    private func writeScroll(_ event: CGEvent, axis: ScrollAxis, scaled: Double, continuous: Bool) {
-        // 离散滚轮（外接鼠标）用累积器：0.5 倍速时单次滚轮刻度不足 1 行，
-        // 直接取整会得到 0 —— 用户会以为「速度调慢后滚轮失效了」。
-        // 定点字段保留小数，所以拖动手感靠它；整数行字段靠累积器补齐。
-        let point: Int64
+        // 点类字段（可带小数）直接缩放
+        let fpOut = fpIn * gain
+        let ptOut = ptIn * gain
+
+        // 行字段（整数）：离散轮用累积器保住小数，连续设备四舍五入
+        var lineOut = lineIn * gain
         if continuous {
-            point = Int64(scaled.rounded())
+            lineOut = lineOut.rounded()
         } else {
             var acc = axis == .vertical ? scrollAccY : scrollAccX
-            acc += scaled
-            let out = acc.rounded(.towardZero)
-            acc -= out
+            acc += lineOut
+            let o = acc.rounded(.towardZero)
+            acc -= o
             if axis == .vertical { scrollAccY = acc } else { scrollAccX = acc }
-            point = Int64(out)
+            lineOut = o
         }
-        let fixedPt = Int64((scaled * 65536).rounded())
 
-        switch axis {
-        case .vertical:
-            event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixedPt)
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: point)
-            event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: point)
-        case .horizontal:
-            event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2, value: fixedPt)
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: point)
-            event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: point)
-        }
+        if fpIn != 0 { event.setIntegerValueField(fpField, value: Int64((fpOut * 65536).rounded())) }
+        if ptIn != 0 { event.setIntegerValueField(ptField, value: Int64(ptOut.rounded())) }
+        if lineIn != 0 { event.setIntegerValueField(lineField, value: Int64(lineOut)) }
+
+        return String(format: "%.2f/%.2f/%.0f→%.2f/%.2f/%.0f",
+                      fpIn, ptIn, lineIn, fpOut, ptOut, lineOut)
     }
 
     // MARK: - 合成事件

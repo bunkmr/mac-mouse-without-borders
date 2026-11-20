@@ -594,10 +594,39 @@ public final class InputController {
     private var locAbsSum: CGFloat = 0
     private var deltaScaleProbeCount = 0
 
+    /// 滚轮探针（`MWB_SCROLL_PROBE=1` 时开启，只打前 20 条）。
+    ///
+    /// 【为什么需要它】「滚轮滚得少 / 不跟手」有两种完全不同的成因：
+    ///   ① 设备本身每格只报 1~3 点，再乘任何系统加速也不够；
+    ///   ② 事件里其实有足够的量，被某个环节吃掉了。
+    /// 不看真实数字无法区分。三套 delta 单位不同（点 / 点 / **行**），
+    /// 只打其中一个是必然误判——这正是之前滚轮改写踩过的坑。
+    /// 开关：`defaults write com.laozhao.mwb.rawhid MWBScrollProbe -bool true`
+    /// 或环境变量 `MWB_SCROLL_PROBE=1`（后者在 GUI 启动时注入不了，实际用前者）。
+    /// 打完 20 条自动停，不会长期刷日志。
+    private static let scrollProbeEnabled =
+        ProcessInfo.processInfo.environment["MWB_SCROLL_PROBE"] != nil
+        || UserDefaults.standard.bool(forKey: "MWBScrollProbe")
+    private var scrollProbeCount = 0
+
     /// 已转发给 Windows 但尚未抬起（DOWN 包发过、UP 包没发）的鼠标键集合。
     /// 离开远端/断开/退出时必须补发抬起，否则 Windows 会一直停在「左键按住」状态 ——
     /// 用户会感觉那边鼠标像被粘住，点哪都是拖拽。
-    private var remotePressedButtons: Set<Int32> = []
+    ///
+    /// ★ 存的是 **macOS 按键号**（0=左 1=右 2=中 3=后退 4=前进），不是 Windows 的
+    ///   `WM_*BUTTONDOWN` 标志位。原因：补发抬起时要知道是 XBUTTON1 还是 XBUTTON2，
+    ///   而旧实现按标志位反查，把侧键一律映射成 `WM_MBUTTONUP`（抬起的是中键），
+    ///   侧键拖拽就会在对端永久卡住。
+    private var remotePressedButtons: Set<Int> = []
+
+    /// 本机侧正在按住的鼠标键（同样的 macOS 按键号）。
+    ///
+    /// 【为什么必须有】跨屏的那一帧，用户手上常常还按着左键（拖窗口、框选、拖滚动条）。
+    /// 旧实现只在「已经在远端」时才记账，本机按下的键**完全没有记录**，
+    /// 于是 `enterRemote()` 只发了一个 MOVE 包 —— Windows 那边从没收到
+    /// `WM_LBUTTONDOWN`，自然没有"按住"这回事，用户看到的就是
+    /// 「拖到一半，按住的动作消失了」。
+    private var localPressedButtons: Set<Int> = []
 
     /// 是否启用本地输入捕获（Mac 作为控制端时）。
     public var captureEnabled = false
@@ -2485,6 +2514,18 @@ public final class InputController {
                 return swallow ? nil : Unmanaged.passUnretained(event)
             }
 
+            // ★ 记录「本机侧按住的键」，供跨屏那一刻补发按下包。
+            //   放在可编程键处理**之后**：那些键已经被映射成滚动/拖动手势，
+            //   不是普通点击，不该被带过边界。
+            //   放在 `guard swallowingInput` **之前**：本机侧才是这里要记的场景。
+            if !swallowingInput {
+                if isButtonDown {
+                    localPressedButtons.insert(buttonNumber)
+                } else {
+                    localPressedButtons.remove(buttonNumber)
+                }
+            }
+
             // 未取得远端控制权时，点击/按键都属于本机，绝不转发。
             // 自检期间同理（swallowingInput 为 false）—— 那 6 秒用户仍要能正常点本机。
             guard swallowingInput else { return Unmanaged.passUnretained(event) }
@@ -2519,7 +2560,8 @@ public final class InputController {
                 }
             }
             // 记录「已转发但还没抬起」的键，离开远端时补发抬起，防止 Windows 卡在拖拽态。
-            if isDown { remotePressedButtons.insert(downFlag) } else { remotePressedButtons.remove(downFlag) }
+            if isDown { remotePressedButtons.insert(buttonNumber) }
+            else { remotePressedButtons.remove(buttonNumber) }
             var p = DataPacket(type: .mouse)
             p.mouseFlags = isDown ? downFlag : upFlag
             p.mouseWheel = xButton          // 仅 XButton 包有意义，其余为 0
@@ -2529,6 +2571,17 @@ public final class InputController {
             return nil // 远端控制时吞掉本地点击，避免同时操作两台机器
 
         case .scrollWheel:
+            if Self.scrollProbeEnabled, scrollProbeCount < 20 {
+                scrollProbeCount += 1
+                let fp = Double(event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1)) / 65536.0
+                let pt = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+                let line = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+                let cont = event.getIntegerValueField(.scrollWheelEventIsContinuous)
+                let phase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+                let mom = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+                diag("[MWB] 滚轮探针 #\(scrollProbeCount)：连续=\(cont) 阶段=\(phase) 惯性=\(mom)"
+                     + " 定点Δ=\(String(format: "%.2f", fp)) 点Δ=\(pt) 行Δ=\(line)")
+            }
             let rawDy = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
 
             // ★ 按住可编程键 + 滚动 → 轴改写（滚动 / 水平滚动 / 缩放）。
@@ -3031,6 +3084,11 @@ public final class InputController {
         diag("[MWB] 控制权已切换到 Windows ⟶  (入口=\(switchEdge) 落点=\(Int(virtualRemote.x)),\(Int(virtualRemote.y)))")
         onSwitchChanged?(true)
 
+        // ★ 先补发「仍按住」的键，再发第一帧位移。
+        //   顺序不能反：Windows 要先收到 WM_LBUTTONDOWN 才会进入拖拽态，
+        //   先到的 MOVE 只会被当成普通悬停，之后的移动就没有"按住"的语义了。
+        transferLocalButtonsToRemote()
+
         sendMouseMovePacket(force: true)
     }
 
@@ -3041,16 +3099,70 @@ public final class InputController {
         let pending = remotePressedButtons
         guard !pending.isEmpty else { return }
         remotePressedButtons.removeAll()
-        for downFlag in pending {
-            let upFlag: Int32 = (downFlag == WM_LBUTTONDOWN) ? WM_LBUTTONUP
-                             : (downFlag == WM_RBUTTONDOWN) ? WM_RBUTTONUP : WM_MBUTTONUP
-            var p = DataPacket(type: .mouse)
-            p.mouseFlags = upFlag
-            p.mouseX = Int32(virtualRemote.x)
-            p.mouseY = Int32(virtualRemote.y)
-            onCaptured?(p)
+        for macButton in pending {
+            sendButtonPacket(macButton: macButton, down: false)
         }
         diag("[MWB] 离开远端：已补发 \(pending.count) 个鼠标抬起包（避免对端卡在拖拽态）")
+    }
+
+    /// 把「本机侧还按着的键」移交给远端。
+    ///
+    /// 【为什么这是跨屏拖拽的关键】跨屏发生在两次鼠标事件之间，用户手上的按键不会
+    /// 因为光标换了机器就松开。旧实现只在本机侧记账、`enterRemote()` 只发 MOVE，
+    /// 于是 Windows 从头到尾没收到 `WM_LBUTTONDOWN` —— 拖到一半的窗口/框选在那边
+    /// 根本不存在"按住"这回事，体感就是「按住的动作消失了」。
+    ///
+    /// 这里按 macOS 按键号逐个补发按下，并登记到 `remotePressedButtons`，
+    /// 之后在远端松开时就能正常发出抬起包，两端状态保持一致。
+    private func transferLocalButtonsToRemote() {
+        // 记账 + 硬件真值取并集。
+        //
+        // 只靠记账会漏一种情况：用户在远端拖拽 → 被强制交回本机（链路抖动/投放），
+        // 手还按着键就又推回去，此时记账里已经没有这个键了。
+        // `CGEventSource.buttonState` 读的是**设备当前状态**，不受我们记账影响。
+        var held = localPressedButtons
+        for b in 0...4 where Self.isButtonPhysicallyDown(b) { held.insert(b) }
+        guard !held.isEmpty else { return }
+
+        localPressedButtons.removeAll()
+        for macButton in held {
+            sendButtonPacket(macButton: macButton, down: true)
+            remotePressedButtons.insert(macButton)
+        }
+        diag("[MWB] 跨屏瞬间带过去 \(held.count) 个仍按住的鼠标键："
+             + held.sorted().map { physicalButtonLabel($0) }.joined(separator: "、")
+             + "（否则对端拿不到 DOWN，拖拽会断）")
+    }
+
+    /// 设备上这个键此刻是不是真的按着（与我们的记账无关）。
+    ///
+    /// `CGEventSource.buttonState` 只认左 / 右 / 中三个键（`CGMouseButton` 的定义域），
+    /// 侧键查不到 —— 那两个只能靠记账，所以上面取的是并集而不是替换。
+    private static func isButtonPhysicallyDown(_ macButton: Int) -> Bool {
+        let b: CGMouseButton
+        switch macButton {
+        case 0: b = .left
+        case 1: b = .right
+        case 2: b = .center
+        default: return false
+        }
+        return CGEventSource.buttonState(.combinedSessionState, button: b)
+    }
+
+    /// 按 macOS 按键号构造并发送一个按下/抬起包。
+    private func sendButtonPacket(macButton: Int, down: Bool) {
+        var p = DataPacket(type: .mouse)
+        switch macButton {
+        case 0: p.mouseFlags = down ? WM_LBUTTONDOWN : WM_LBUTTONUP
+        case 1: p.mouseFlags = down ? WM_RBUTTONDOWN : WM_RBUTTONUP
+        case 2: p.mouseFlags = down ? WM_MBUTTONDOWN : WM_MBUTTONUP
+        default:
+            p.mouseFlags = down ? WM_XBUTTONDOWN : WM_XBUTTONUP
+            p.mouseWheel = Int32(Self.xButtonNumber(forMacNumber: macButton))
+        }
+        p.mouseX = Int32(virtualRemote.x)
+        p.mouseY = Int32(virtualRemote.y)
+        onCaptured?(p)
     }
 
     /// 交回本机控制。

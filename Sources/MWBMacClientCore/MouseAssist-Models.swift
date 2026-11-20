@@ -254,7 +254,7 @@ struct AppSettings: Codable, Equatable {
         fixed.linearGain = min(max(linearGain.isFinite ? linearGain : 1.6, 0.3), 3.0)
         fixed.progressiveMaxGain = min(max(progressiveMaxGain.isFinite ? progressiveMaxGain : 3.0, 1.0), 5.0)
         fixed.progressiveExponent = min(max(progressiveExponent.isFinite ? progressiveExponent : 2.0, 1.0), 3.0)
-        fixed.scrollSpeed = min(max(scrollSpeed.isFinite ? scrollSpeed : 1.0, 0.2), 3.0)
+        fixed.scrollSpeed = min(max(scrollSpeed.isFinite ? scrollSpeed : 1.0, 0.2), 6.0)
         return fixed
     }
 }
