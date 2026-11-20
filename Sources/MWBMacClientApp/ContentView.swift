@@ -145,11 +145,23 @@ struct ContentView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(state.connected ? .green : (state.connecting ? .orange : .red))
-                .frame(width: 9, height: 9)
+            // 双圈状态灯：外圈是淡光晕、内圈是实心点。
+            // 单圈 9pt 圆点在毛玻璃背景上偏"脏"，加一层同色淡光晕后
+            // 绿/橙/红的辨识度明显提高，也更像 macOS 自带的状态指示。
+            ZStack {
+                Circle()
+                    .fill(statusColor.opacity(0.18))
+                    .frame(width: 16, height: 16)
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+            }
+            .help(statusColor == .green ? L("已连接") : (statusColor == .orange ? L("正在连接") : L("未连接")))
+
             VStack(alignment: .leading, spacing: 1) {
-                Text("Mouse Without Borders").font(.headline)
+                // App 名在 Info.plist 里已经是「鼠标助手」，标题跟着改，
+                // 否则窗口标题和程序坞里的名字对不上（用户会以为装错了两个 App）。
+                Text(L("鼠标助手")).font(.headline)
                 Text(state.controllingRemote ? L("⟶ 正在控制 Windows") : state.statusText)
                     .font(.caption)
                     .foregroundStyle(state.controllingRemote ? .blue : .secondary)
@@ -167,9 +179,15 @@ struct ContentView: View {
                 Image(systemName: "power").font(.caption)
             }
             .buttonStyle(.bordered)
-            .help(L("退出 MWB（也会恢复鼠标光标）"))
+            .help(L("退出鼠标助手（也会恢复鼠标光标与指针参数）"))
         }
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 8)
+    }
+
+    /// 连接状态色。抽出来是因为状态灯与 tooltip 都要用，写在两处容易改漏。
+    private var statusColor: Color {
+        if state.connected { return .green }
+        return state.connecting ? .orange : .red
     }
 
     // MARK: - 页签栏
@@ -250,10 +268,14 @@ struct ContentView: View {
     @State private var maProgExp: Double = 2.0
     @State private var maScrollEnabled: Bool = false
     @State private var maScrollSpeed: Double = 1.0
+    @State private var maScrollAdaptive: Bool = true
     @State private var maScrollRevV: Bool = false
     @State private var maScrollRevH: Bool = false
     @State private var maScrollTrackpad: Bool = false
     @State private var maStrategy: String = "自定义"
+    /// 指针页的「恢复默认」二次确认。HID 参数一改就作用于全系统，
+    /// 误点会让用户以为鼠标坏了，所以不做成一键生效。
+    @State private var maConfirmReset = false
 
     /// 手动改了灵敏度/加速度后，预设名就不再成立 —— 统一打回「自定义」。
     /// 不这么做的话界面会一直显示「轨迹球 · 均衡」，而实际参数早已不是那一档，
@@ -262,102 +284,104 @@ struct ContentView: View {
 
     private var pointerTab: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SectionTitle(L("预设"))
-            Picker("", selection: Binding(
-                get: { maPresetNames.contains(maStrategy) ? maStrategy : L("自定义") },
-                set: { applyStrategy($0) }
-            )) {
-                ForEach(MouseAssistEngine.strategyPresets, id: \.name) { p in
-                    Text(L(p.name)).tag(p.name)
-                }
-                Text(L("自定义")).tag(L("自定义"))
-            }
-            .pickerStyle(.menu).labelsHidden()
-            if let p = MouseAssistEngine.strategyPresets.first(where: { $0.name == maStrategy }) {
-                Text(L(p.summary))
-                    .font(.caption).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-            SectionTitle(L("灵敏度与加速度"))
-            row(L("灵敏度 CPI")) {
+            // 顶部：预设 + 重置。
+            //
+            // 【为什么包进卡片】它原来裸露在页面最上方，下面紧跟一张卡片 ——
+            // 视觉上像"两个不相干的东西"，而实际上预设改的就是下面那张卡里的
+            // 灵敏度与加速度。同类信息放在同一个容器里，用户才不会以为
+            // 上面那个下拉是"另一个功能"。
+            Card(title: L("预设"), icon: "slider.horizontal.3") {
                 HStack(spacing: 8) {
-                    Slider(value: $maSensitivity, in: 180...1200, step: 10)
-                    Text("\(Int(maSensitivity))")
-                        .monospacedDigit().frame(width: 46, alignment: .trailing)
-                }
-            }
-            row(L("加速度")) {
-                HStack(spacing: 8) {
-                    Slider(value: $maAcceleration, in: 0.2...2.5, step: 0.05)
-                    Text(String(format: "%.2f", maAcceleration))
-                        .monospacedDigit().frame(width: 46, alignment: .trailing)
-                }
-            }
-            Text(L("CPI 越大越慢；加速度越大「拨快滑快」越明显。改动立即生效，退出 App 会把系统原值还原。"))
-                .font(.caption).foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    Picker("", selection: Binding(
+                        get: { maPresetNames.contains(maStrategy) ? maStrategy : L("自定义") },
+                        set: { applyStrategy($0) }
+                    )) {
+                        ForEach(MouseAssistEngine.strategyPresets, id: \.name) { p in
+                            Text(L(p.name)).tag(p.name)
+                        }
+                        Text(L("自定义")).tag(L("自定义"))
+                    }
+                    .pickerStyle(.menu).labelsHidden()
+                    .help(L("常用档位。选一个会同时改灵敏度与加速度；之后手调任一滑块会自动变成「自定义」。"))
 
-            Divider()
-            SectionTitle(L("指针曲线"))
-            Picker("", selection: $maCurve) {
-                Text(L("系统原生")).tag("system")
-                Text(L("线性")).tag("linear")
-                Text(L("渐进")).tag("progressive")
-            }
-            .pickerStyle(.segmented).labelsHidden()
+                    Spacer(minLength: 0)
 
-            if maCurve == "linear" {
-                row(L("线性倍数")) {
-                    HStack(spacing: 8) {
-                        Slider(value: $maLinearGain, in: 0.3...3.0, step: 0.1)
-                        Text(String(format: "%.1f×", maLinearGain))
-                            .monospacedDigit().frame(width: 46, alignment: .trailing)
+                    Button {
+                        maConfirmReset = true
+                    } label: {
+                        Label(L("重置"), systemImage: "arrow.counterclockwise")
+                            .font(.caption)
                     }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help(L("回到推荐值：系统原生曲线、滚轮改写关闭、灵敏度取内置均衡档。"))
+                    .confirmationDialog(L("重置指针设置？"), isPresented: $maConfirmReset, titleVisibility: .visible) {
+                        Button(L("重置为推荐值"), role: .destructive) { resetPointerSettings() }
+                        Button(L("取消"), role: .cancel) {}
+                    } message: {
+                        Text(L("会立即改变全系统的指针灵敏度与加速度；退出 App 后仍会还原成你原来的值。"))
+                    }
+                }
+                if let p = MouseAssistEngine.strategyPresets.first(where: { $0.name == maStrategy }) {
+                    Hint(L(p.summary))
                 }
             }
-            if maCurve == "progressive" {
-                row(L("满速增益")) {
-                    HStack(spacing: 8) {
-                        Slider(value: $maProgMax, in: 1.0...5.0, step: 0.1)
-                        Text(String(format: "%.1f×", maProgMax))
-                            .monospacedDigit().frame(width: 46, alignment: .trailing)
-                    }
-                }
-                row(L("曲线硬度")) {
-                    HStack(spacing: 8) {
-                        Slider(value: $maProgExp, in: 1.0...4.0, step: 0.1)
-                        Text(String(format: "%.1f", maProgExp))
-                            .monospacedDigit().frame(width: 46, alignment: .trailing)
-                    }
-                }
-            }
-            Text(L("系统原生最稳（不拦事件）；线性 = 固定倍数放大；渐进 = 慢拨 1:1、越快增益越高，硬度越大则「慢时更慢、快时更猛」。"))
-                .font(.caption).foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
-            Divider()
-            SectionTitle(L("滚轮"))
-            Toggle(L("调整滚轮速度"), isOn: $maScrollEnabled)
-            if maScrollEnabled {
-                row(L("速度")) {
-                    HStack(spacing: 8) {
-                        Slider(value: $maScrollSpeed, in: 0.2...6.0, step: 0.1)
-                        Text(String(format: "%.1f×", maScrollSpeed))
-                            .monospacedDigit().frame(width: 46, alignment: .trailing)
-                    }
+            Card(title: L("指针手感"), icon: "cursorarrow.motionlines") {
+                SliderRow(title: L("灵敏度 CPI"), value: $maSensitivity,
+                          range: 180...1200, step: 10) { "\(Int($0))" }
+                SliderRow(title: L("加速度"), value: $maAcceleration,
+                          range: 0.2...2.5, step: 0.05) { String(format: "%.2f", $0) }
+
+                Divider().padding(.vertical, 2)
+
+                Picker("", selection: $maCurve) {
+                    Text(L("系统原生")).tag("system")
+                    Text(L("线性")).tag("linear")
+                    Text(L("渐进")).tag("progressive")
                 }
-                Toggle(L("垂直反向"), isOn: $maScrollRevV)
-                Toggle(L("水平反向"), isOn: $maScrollRevH)
-                Toggle(L("也作用于触控板"), isOn: $maScrollTrackpad)
+                .pickerStyle(.segmented).labelsHidden()
+                .help(L("系统原生：完全不动系统事件，最稳。\n线性：位移统一乘一个固定倍数。\n渐进：慢拨 1:1 保精度，越快增益越高。"))
+
+                if maCurve == "linear" {
+                    SliderRow(title: L("线性倍数"), value: $maLinearGain,
+                              range: 0.3...3.0, step: 0.1) { String(format: "%.1f×", $0) }
+                }
+                if maCurve == "progressive" {
+                    SliderRow(title: L("满速增益"), value: $maProgMax,
+                              range: 1.0...5.0, step: 0.1) { String(format: "%.1f×", $0) }
+                    SliderRow(title: L("曲线硬度"), value: $maProgExp,
+                              range: 1.0...4.0, step: 0.1) { String(format: "%.1f", $0) }
+                }
+
+                Hint(L("CPI 越大越慢。改动即时生效；退出 App 会把系统原值还原。"))
             }
-            Text(L("这些改写只在操作本机时生效；跨屏到 Windows 会自动让路，远端速度用「基础设置 → 远端速度」调。"))
-                .font(.caption).foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(L("注意：跨屏时「Windows 发给本机」与「本机发给 Windows」两个方向的滚轮反转在「键盘映射 → 鼠标按键」里，和这里的本机滚轮改写是两回事。"))
-                .font(.caption).foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+
+            // 标题加「本机」限定：键盘映射页里还有一组「滚轮方向反转」（跨屏两个方向），
+            // 两处都叫"滚轮"时，用户看到的第一反应是"我到底该改哪个"。
+            Card(title: L("滚轮（本机）"), icon: "scroll") {
+                ToggleRow(title: L("调整滚轮速度"), isOn: $maScrollEnabled)
+                    
+
+                if maScrollEnabled {
+                    SliderRow(title: L("速度"), value: $maScrollSpeed,
+                              range: 0.2...6.0, step: 0.1) { String(format: "%.1f×", $0) }
+
+                    ToggleRow(title: L("自适应（慢滚精确）"), isOn: $maScrollAdaptive)
+                        
+                        .help(L("开启：慢慢搓时按 1:1 走（方便停在某一行），连续快滚才放大到上面的倍数。\n关闭：不论快慢都用固定倍数。"))
+
+                    ToggleRow(title: L("垂直反向"), isOn: $maScrollRevV)
+                        
+                    ToggleRow(title: L("水平反向"), isOn: $maScrollRevH)
+                        
+                    ToggleRow(title: L("也作用于触控板"), isOn: $maScrollTrackpad)
+                        
+                }
+
+                Hint(L("只在操作本机时生效，跨屏到 Windows 会自动让路。"))
+                Hint(L("跨屏两个方向的滚轮反转在「键盘映射 → 鼠标按键」里，与本页是两回事。"))
+            }
         }
         .onAppear(perform: loadPointerSnapshot)
         .onChange(of: maSensitivity) { _ in markCustom(); pushPointerSnapshot() }
@@ -368,6 +392,7 @@ struct ContentView: View {
         .onChange(of: maProgExp) { _ in pushPointerSnapshot() }
         .onChange(of: maScrollEnabled) { _ in pushPointerSnapshot() }
         .onChange(of: maScrollSpeed) { _ in pushPointerSnapshot() }
+        .onChange(of: maScrollAdaptive) { _ in pushPointerSnapshot() }
         .onChange(of: maScrollRevV) { _ in pushPointerSnapshot() }
         .onChange(of: maScrollRevH) { _ in pushPointerSnapshot() }
         .onChange(of: maScrollTrackpad) { _ in pushPointerSnapshot() }
@@ -382,10 +407,40 @@ struct ContentView: View {
             maStrategy = L("自定义")
             return
         }
-        maStrategy = p.name
-        maSensitivity = p.sensitivity
-        maAcceleration = p.acceleration
-        pushPointerSnapshot()
+        // ★ 一次性提交完整快照，而不是"先改灵敏度、再改加速度"。
+        //   后者会触发两次 onChange，中间那次是「新灵敏度 + 旧加速度」的半成品组合，
+        //   等于把一组谁都没选过的参数（连带一次 HID 写）灌进系统。
+        var snap = MouseAssistEngine.shared.pointerSnapshot
+        snap.sensitivity = p.sensitivity
+        snap.acceleration = p.acceleration
+        snap.strategyName = p.name
+        MouseAssistEngine.shared.updatePointer(snap)
+        loadPointerSnapshot()
+    }
+
+    /// 重置为推荐值。
+    ///
+    /// 【为什么不叫「恢复默认」】"默认"容易被理解成"系统原值"，但我们并没有在
+    /// 启动时持久化那组值（`HIDController` 只在内存里 capture）。这里给的是
+    /// **内置均衡档 + 关闭所有事件改写**，是一个确定的、可解释的状态。
+    /// 文案与确认框都按这个意思写，避免用户以为能把系统调回出厂。
+    private func resetPointerSettings() {
+        let balanced = MouseAssistEngine.strategyPresets.first { $0.name.contains("均衡") }
+            ?? MouseAssistEngine.strategyPresets.first
+        var snap = MouseAssistEngine.shared.pointerSnapshot
+        if let b = balanced {
+            snap.sensitivity = b.sensitivity
+            snap.acceleration = b.acceleration
+        }
+        snap.curve = "system"
+        snap.scrollEnabled = false
+        snap.scrollAdaptive = false
+        snap.scrollReverseVertical = false
+        snap.scrollReverseHorizontal = false
+        snap.scrollAffectsTrackpad = false
+        snap.strategyName = L("自定义")
+        MouseAssistEngine.shared.updatePointer(snap)
+        loadPointerSnapshot()
     }
 
     /// 手调灵敏度/加速度 → 预设名失效。只在「当前名是个真预设」时才改，
@@ -406,6 +461,7 @@ struct ContentView: View {
         maProgExp = s.progressiveExponent
         maScrollEnabled = s.scrollEnabled
         maScrollSpeed = s.scrollSpeed
+        maScrollAdaptive = s.scrollAdaptive
         maScrollRevV = s.scrollReverseVertical
         maScrollRevH = s.scrollReverseHorizontal
         maScrollTrackpad = s.scrollAffectsTrackpad
@@ -441,6 +497,7 @@ struct ContentView: View {
                 || maProgExp != cur.progressiveExponent
                 || maScrollEnabled != cur.scrollEnabled
                 || maScrollSpeed != cur.scrollSpeed
+                || maScrollAdaptive != cur.scrollAdaptive
                 || maScrollRevV != cur.scrollReverseVertical
                 || maScrollRevH != cur.scrollReverseHorizontal
                 || maScrollTrackpad != cur.scrollAffectsTrackpad
@@ -457,6 +514,7 @@ struct ContentView: View {
             scrollReverseVertical: maScrollRevV,
             scrollReverseHorizontal: maScrollRevH,
             scrollAffectsTrackpad: maScrollTrackpad,
+            scrollAdaptive: maScrollAdaptive,
             strategyName: maStrategy,
             isEnabled: cur.isEnabled))
     }
@@ -472,23 +530,23 @@ struct ContentView: View {
     ///   （2026-09-19 / 2026-10-06）都栽在同一处，所以这里刻意拆干净。
     @ViewBuilder
     private var standbyWakeSection: some View {
-        Divider()
-        SectionTitle(L("待机唤醒（屏幕熄灭后仍可被 Windows 键鼠唤醒）"))
-        Toggle(L("屏幕熄灭后仍可被 Windows 鼠标唤醒"), isOn: $state.standbyWakeEnabled)
-            .help(Self.standbyHelp)
-        Toggle(L("仅在插电时生效（电池时照常深度睡眠）"), isOn: $state.standbyWakeACOnly)
-            .disabled(!state.standbyWakeEnabled)
-            .help(Self.standbyHelpAcOnly)
-        HStack(spacing: 8) {
-            Text(standbyStatusLine).font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            Button {
-                state.runStandbyWakeSelfTest()
-            } label: {
-                Label(L("唤醒自检"), systemImage: "sun.max").font(.caption)
+        Card(title: L("待机唤醒"), icon: "moon.zzz", trailing: L("屏幕熄灭后仍可被唤醒")) {
+            ToggleRow(title: L("屏幕熄灭后仍可被 Windows 鼠标唤醒"), isOn: $state.standbyWakeEnabled)
+                .help(Self.standbyHelp)
+            ToggleRow(title: L("仅在插电时生效（电池时照常深度睡眠）"), isOn: $state.standbyWakeACOnly)
+                .disabled(!state.standbyWakeEnabled)
+                .help(Self.standbyHelpAcOnly)
+            HStack(spacing: 8) {
+                Text(standbyStatusLine).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    state.runStandbyWakeSelfTest()
+                } label: {
+                    Label(L("唤醒自检"), systemImage: "sun.max").font(.caption)
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .help(Self.standbyHelpTest)
             }
-            .buttonStyle(.bordered).controlSize(.small)
-            .help(Self.standbyHelpTest)
         }
     }
 
@@ -516,77 +574,70 @@ struct ContentView: View {
 
     private var basicsTab: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionTitle(L("Windows 主机"))
-            row(L("IP 地址")) {
-                TextField("192.168.2.136", text: $state.host).textFieldStyle(.roundedBorder)
-            }
-            row(L("端口 / 密钥")) {
-                HStack(spacing: 6) {
-                    TextField("15101", text: $state.portText)
-                        .frame(width: 60).textFieldStyle(.roundedBorder)
-                    SecureField(L("配对码"), text: $state.securityKey).textFieldStyle(.roundedBorder)
+            Card(title: L("Windows 主机"), icon: "pc") {
+                row(L("IP 地址")) {
+                    TextField("192.168.2.136", text: $state.host).textFieldStyle(.roundedBorder)
+                }
+                row(L("端口 / 密钥")) {
+                    HStack(spacing: 6) {
+                        TextField("15101", text: $state.portText)
+                            .frame(width: 60).textFieldStyle(.roundedBorder)
+                        SecureField(L("配对码"), text: $state.securityKey).textFieldStyle(.roundedBorder)
+                    }
                 }
             }
 
             screenLayoutSection
 
-            Divider()
-            // 远端速度：乘在「HID 原始位移自动标定值」上。默认 1.5（实测最接近本机手感）。
-            row(L("远端速度")) {
+            // 「远端速度 / 隐藏光标 / 两套自检」原本散在分割线之间，没有标题，
+            // 用户很难一眼说出这一坨是干什么的 —— 它们其实是同一件事：
+            // 跨屏过去之后，本机和 Windows 两边的指针怎么表现。
+            Card(title: L("跨屏指针"), icon: "cursorarrow.motionlines") {
+                // 远端速度：乘在「HID 原始位移自动标定值」上。默认 1.5（实测最接近本机手感）。
+                row(L("远端速度")) {
+                    HStack(spacing: 8) {
+                        Slider(value: $state.rawHIDGain, in: 0.5...3.0, step: 0.1)
+                        Text(String(format: "%.1f×", state.rawHIDGain))
+                            .monospacedDigit()
+                            .frame(width: 42, alignment: .trailing)
+                    }
+                }
+                .help("控制 Windows 时的指针速度倍率：1.0 = 与本机中速拨动等速，默认 1.5。"
+                      + "拖动即时生效，正在跨屏时也能立刻感觉到变化；觉得快拨跟不上就调大，一甩就过头就调小。")
+
+                // 长说明收进 tooltip（悬停才看），避免占掉面板高度。
+                ToggleRow(title: L("控制 Windows 时隐藏并锁定本机光标"), isOn: $state.lockCursorWhileRemote)
+                    .help("开启后鼠标跨到 Windows 时，Mac 上的光标会【隐藏】并把位置钉在屏幕边缘，"
+                          + "回到本机时自动恢复显示。"
+                          + "隐藏靠 CGDisplayHideCursor（实测有效），退出/断开/紧急热键都会恢复，"
+                          + "不会留下一个看不见的光标。")
+
                 HStack(spacing: 8) {
-                    Slider(value: $state.rawHIDGain, in: 0.5...3.0, step: 0.1)
-                    Text(String(format: "%.1f×", state.rawHIDGain))
-                        .monospacedDigit()
-                        .frame(width: 42, alignment: .trailing)
-                }
-            }
-            .help("控制 Windows 时的指针速度倍率：1.0 = 与本机中速拨动等速，默认 1.5。"
-                  + "拖动即时生效，正在跨屏时也能立刻感觉到变化；觉得快拨跟不上就调大，一甩就过头就调小。")
+                    Button {
+                        state.runCursorLockSelfTest()
+                    } label: {
+                        Label(L("锁定自检"), systemImage: "scope").font(.caption)
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(state.connected)
+                    .help("不需要连接 Windows：点一下，然后在这 6 秒里晃动鼠标，Mac 光标若停住不动即说明锁定生效。")
 
-            // 长说明收进 tooltip（悬停才看），避免占掉面板高度。
-            Toggle(L("控制 Windows 时隐藏并锁定本机光标"), isOn: $state.lockCursorWhileRemote)
-                .help("开启后鼠标跨到 Windows 时，Mac 上的光标会【隐藏】并把位置钉在屏幕边缘，"
-                      + "回到本机时自动恢复显示。"
-                      + "隐藏靠 CGDisplayHideCursor（实测有效），退出/断开/紧急热键都会恢复，"
-                      + "不会留下一个看不见的光标。")
-
-            HStack(spacing: 8) {
-                Button {
-                    state.runCursorLockSelfTest()
-                } label: {
-                    Label(L("锁定自检"), systemImage: "scope").font(.caption)
+                    Button {
+                        state.runSwitchSelfTest()
+                    } label: {
+                        Label(L("跨屏自检"), systemImage: "arrow.left.arrow.right").font(.caption)
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(state.connected)
+                    .help("不需要连接 Windows：用合成事件跑一遍「滑出到对端 → 浅进一段 → 推回本机」，"
+                          + "验证鼠标回得来、且交回本机后不会被立刻弹回去。")
+                    Spacer()
                 }
-                .buttonStyle(.bordered).controlSize(.small)
-                .disabled(state.connected)
-                .help("不需要连接 Windows：点一下，然后在这 6 秒里晃动鼠标，Mac 光标若停住不动即说明锁定生效。")
-
-                Button {
-                    state.runSwitchSelfTest()
-                } label: {
-                    Label(L("跨屏自检"), systemImage: "arrow.left.arrow.right").font(.caption)
-                }
-                .buttonStyle(.bordered).controlSize(.small)
-                .disabled(state.connected)
-                .help("不需要连接 Windows：用合成事件跑一遍「滑出到对端 → 浅进一段 → 推回本机」，"
-                      + "验证鼠标回得来、且交回本机后不会被立刻弹回去。")
-                Spacer()
             }
 
             standbyWakeSection
-
-            Divider()
-            SectionTitle(L("本机"))
             localMachineSection
-
-            Divider()
-            // ★ 「语言」这一栏**必须双语常显**（不走 L() 翻译）：
-            //   它是"切错了语言的人"唯一的自救入口 —— 全站只有这里不能跟着语言变。
-            //   顺序随当前语言摆动，读起来才自然。
-            SectionTitle(Lang.isEnglish ? "Language / 语言" : "语言 / Language")
             languageSection
-
-            Divider()
-            SectionTitle(L("连接状态"))
             statusSection
         }
         .padding(12)
@@ -653,21 +704,17 @@ struct ContentView: View {
     ///   · 「屏幕方位」→ 由本机与对端的相对位置**推导**，下方的方向按钮只是它的快捷改法。
     /// 参考同类软件（Synergy / Barrier / Input Leap）的 "Screens & Links"：
     /// 方位本就是"图上的相对位置"，不该再单开一个下拉框。
-    private var screenLayoutSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider()
-            HStack(spacing: 6) {
-                SectionTitle(L("屏幕布局"))
-                Spacer()
-                if let m = state.matrix, m.receivedMatrix {
-                    Text(m.twoRow ? "2×2" : "1×4")
-                        .font(.system(size: 9)).foregroundStyle(.secondary)
-                    if m.wrap {
-                        Text(L("环绕")).font(.system(size: 9)).foregroundStyle(.secondary)
-                    }
-                }
-            }
+    /// 牌面右上角的小标签（`2×2`、`环绕`）。原来单独占一个 HStack，
+    /// 折进卡片标题栏后与「屏幕布局」同行，省一行高度。
+    private var layoutBadge: String? {
+        guard let m = state.matrix, m.receivedMatrix else { return nil }
+        var parts = [m.twoRow ? "2×2" : "1×4"]
+        if m.wrap { parts.append(L("环绕")) }
+        return parts.joined(separator: " · ")
+    }
 
+    private var screenLayoutSection: some View {
+        Card(title: L("屏幕布局"), icon: "rectangle.3.group", trailing: layoutBadge) {
             boardGrid
 
             Text(layoutHint)
@@ -813,36 +860,39 @@ struct ContentView: View {
 
     @ViewBuilder
     private var localMachineSection: some View {
-        row(L("本机名称")) {
-            TextField("MacBook-Pro-2", text: $state.machineName).textFieldStyle(.roundedBorder)
+        Card(title: L("本机"), icon: "desktopcomputer") {
+            row(L("本机名称")) {
+                TextField("MacBook-Pro-2", text: $state.machineName).textFieldStyle(.roundedBorder)
+            }
+
+            HStack(spacing: 6) {
+                Text(L("远端分辨率")).font(.caption).foregroundStyle(.secondary).frame(width: 84, alignment: .leading)
+                TextField("1920", text: $state.remoteW).frame(width: 56).textFieldStyle(.roundedBorder)
+                Text("×").foregroundStyle(.secondary)
+                TextField("1080", text: $state.remoteH).frame(width: 56).textFieldStyle(.roundedBorder)
+                Spacer()
+            }
+            .disabled(state.proportionalMapping)
+            .opacity(state.proportionalMapping ? 0.4 : 1)
+
+            ToggleRow(title: L("按本机屏幕比例映射（推荐）"), isOn: $state.proportionalMapping)
+                .font(.caption)
+            Hint(state.proportionalMapping
+                 ? L("协议原生做法：跨过本机整个屏幕宽 = 跨过 Windows 整个屏幕宽，与对端分辨率无关。")
+                 : L("按对端像素 1:1：填错会让 Windows 光标明显偏快/偏慢。"))
+
+            ToggleRow(title: L("启动后自动连接"), isOn: $state.autoConnect)
         }
-
-        HStack(spacing: 6) {
-            Text(L("远端分辨率")).font(.caption).foregroundStyle(.secondary).frame(width: 84, alignment: .leading)
-            TextField("1920", text: $state.remoteW).frame(width: 56).textFieldStyle(.roundedBorder)
-            Text("×").foregroundStyle(.secondary)
-            TextField("1080", text: $state.remoteH).frame(width: 56).textFieldStyle(.roundedBorder)
-            Spacer()
-        }
-        .disabled(state.proportionalMapping)
-        .opacity(state.proportionalMapping ? 0.4 : 1)
-
-        Toggle(L("按本机屏幕比例映射（推荐）"), isOn: $state.proportionalMapping)
-            .font(.caption)
-        Text(state.proportionalMapping
-             ? L("协议原生做法：跨过本机整个屏幕宽 = 跨过 Windows 整个屏幕宽，与对端分辨率无关。")
-             : L("按对端像素 1:1：填错会让 Windows 光标明显偏快/偏慢。"))
-            .font(.caption2).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-
-        Toggle(L("启动后自动连接"), isOn: $state.autoConnect).font(.caption)
     }
 
     // MARK: - 界面语言
 
     /// 语言设置。默认**跟随系统**（首选语言是 zh* 就中文，其余英文）。
+    ///
+    /// ★ 标题**必须双语常显**（不走 L() 翻译）：它是"切错了语言的人"唯一的自救入口 ——
+    ///   全站只有这里不能跟着语言变。顺序随当前语言摆动，读起来才自然。
     private var languageSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        Card(title: Lang.isEnglish ? "Language / 语言" : "语言 / Language", icon: "globe") {
             row(L("界面语言")) {
                 Picker("", selection: $state.appLanguage) {
                     ForEach(AppLanguage.allCases) { lang in
@@ -851,9 +901,7 @@ struct ContentView: View {
                 }
                 .labelsHidden().pickerStyle(.menu).frame(maxWidth: 180)
             }
-            Text(L("语言切换即时生效。日志内容始终为中文（排查用）。"))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Hint(L("语言切换即时生效。日志内容始终为中文（排查用）。"))
         }
     }
 
@@ -861,37 +909,32 @@ struct ContentView: View {
 
     private var transferTab: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionTitle(L("文件传输"))
-            Toggle(L("拖文件到屏幕边缘即发送"), isOn: $state.dropDockEnabled).font(.caption)
-            Toggle(L("Finder 复制文件(Cmd+C)自动同步"), isOn: $state.clipboardFileEnabled).font(.caption)
-            row(L("端口")) {
-                TextField(L("自动"), text: $state.filePortText)
-                    .frame(width: 76).textFieldStyle(.roundedBorder)
+            Card(title: L("文件传输"), icon: "arrow.up.arrow.down.square") {
+                ToggleRow(title: L("拖文件到屏幕边缘即发送"), isOn: $state.dropDockEnabled)
+                ToggleRow(title: L("Finder 复制文件(Cmd+C)自动同步"), isOn: $state.clipboardFileEnabled)
+                row(L("端口")) {
+                    TextField(L("自动"), text: $state.filePortText)
+                        .frame(width: 76).textFieldStyle(.roundedBorder)
+                }
+                Hint(L("留空 = MWB 原生剪贴板通道（主通道端口-1，即 15100）。Windows 端用 MWB 自带拖放实现接收，无需额外程序。"))
+
+                if !state.fileActivity.isEmpty {
+                    Text(state.fileActivity).font(.caption2).foregroundStyle(.blue)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Text(L("留空 = MWB 原生剪贴板通道（主通道端口-1，即 15100）。Windows 端用 MWB 自带拖放实现接收，无需额外程序。"))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
-            if !state.fileActivity.isEmpty {
-                Text(state.fileActivity).font(.caption2).foregroundStyle(.blue)
-                    .fixedSize(horizontal: false, vertical: true)
+            Card(title: L("剪贴板"), icon: "doc.on.clipboard") {
+                ToggleRow(title: L("同步图片剪贴板"), isOn: $state.clipboardImageEnabled)
+                Hint(L("文本一直同步。图片按 MWB 原生做法传 PNG；超过 1MB 自动改走「发心跳 → 对端回连拉取」，不必额外设置。"))
+                Hint(L("注：>1MB 的图要在「把控制权交回 Windows」的那一刻才会推送，稍等 1~2 秒。"))
             }
 
-            Divider()
-            SectionTitle(L("剪贴板"))
-            Toggle(L("同步图片剪贴板"), isOn: $state.clipboardImageEnabled).font(.caption)
-            Text(L("文本一直同步。图片按 MWB 原生做法传 PNG；超过 1MB 自动改走「发心跳 → 对端回连拉取」，不必额外设置。"))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(L("注：>1MB 的图要在「把控制权交回 Windows」的那一刻才会推送，稍等 1~2 秒。"))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Divider()
-            SectionTitle(L("通道"))
-            channelRow(L("控制通道"), L("TCP 15101 —— 键鼠事件 + 文本剪贴板，变化即推。"))
-            channelRow(L("文件 / 图片"), L("TCP 15100 —— 独立于控制通道，互不阻塞。"))
-            channelRow(L("接收位置"), L("图片剪贴板内容直接写进本机剪贴板；其它文件落在「桌面/MouseWithoutBorders/」。"))
+            Card(title: L("通道"), icon: "network") {
+                channelRow(L("控制通道"), L("TCP 15101 —— 键鼠事件 + 文本剪贴板，变化即推。"))
+                channelRow(L("文件 / 图片"), L("TCP 15100 —— 独立于控制通道，互不阻塞。"))
+                channelRow(L("接收位置"), L("图片剪贴板内容直接写进本机剪贴板；其它文件落在「桌面/MouseWithoutBorders/」。"))
+            }
         }
         .padding(12)
     }
@@ -910,31 +953,27 @@ struct ContentView: View {
     private var keysTab: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !mwbAdvSkipped("cmd") {
-                SectionTitle(L("Command 键"))
-                row(L("Command 键")) {
-                    Picker("", selection: $state.commandKeyMode) {
-                        ForEach(CommandKeyMode.allCases) { m in
-                            Text(m.displayName).tag(m)
+                Card(title: L("Command 键"), icon: "command") {
+                    row(L("Command 键")) {
+                        Picker("", selection: $state.commandKeyMode) {
+                            ForEach(CommandKeyMode.allCases) { m in
+                                Text(m.displayName).tag(m)
+                            }
                         }
+                        .labelsHidden().pickerStyle(.menu).frame(maxWidth: 200)
                     }
-                    .labelsHidden().pickerStyle(.menu).frame(maxWidth: 200)
+                    Hint(state.commandKeyMode.hint)
                 }
-                Text(state.commandKeyMode.hint)
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if !mwbAdvSkipped("mouse") {
-                Divider()
-                SectionTitle(L("鼠标按键"))
-                Text(L("每个按键可分别设置「点按 / 按住滚动 / 按住拖动」在本机与远端的动作，按键可随时增删。"))
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                MouseMappingSection(state: state)
+                Card(title: L("鼠标按键"), icon: "computermouse") {
+                    Hint(L("每个按键可分别设置「点按 / 按住滚动 / 按住拖动」在本机与远端的动作，按键可随时增删。"))
+                    MouseMappingSection(state: state)
+                }
             }
 
             if !mwbAdvSkipped("editor") {
-                Divider()
                 customMappingSection
             }
         }
@@ -951,13 +990,22 @@ struct ContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: 4)
                         .stroke(Color.secondary.opacity(0.3)))
 
+                // 解析结果紧贴编辑框：它描述的是"框里这段文字被理解成了什么"，
+                // 放在框下面才是一句话的因果；原来落在整段说明文字之后，
+                // 空表时那句「未配置自定义映射」悬在页面最底部，像一句无主的标签。
+                Text(state.keyMappingSummary)
+                    .font(.caption2)
+                    .foregroundStyle(state.keyMappingSummary.contains("无法解析") ? .orange : .secondary)
+
                 // ★ 两下捕获自动写一行 —— 手打 `cmd+shift+z = ctrl+y` 这套写法
                 //   要求用户先学会语法，错一个字母就静默不生效（界面上只有个黄三角）。
                 HStack(spacing: 6) {
-                    ChordCaptureButton(target: Self.captureSourceTarget, compact: false) {
+                    ChordCaptureButton(target: Self.captureSourceTarget, compact: false,
+                                       label: L("捕获本机组合")) {
                         pendingSrc = $0; commitCapturePair()
                     }
-                    ChordCaptureButton(target: Self.captureDestTarget, compact: false) {
+                    ChordCaptureButton(target: Self.captureDestTarget, compact: false,
+                                       label: L("捕获远端组合")) {
                         pendingDst = $0; commitCapturePair()
                     }
                     Spacer()
@@ -974,12 +1022,7 @@ struct ContentView: View {
 
                 ChordCaptureHint()
 
-                Text(L("例：`cmd+shift+z = ctrl+y`、`cmd+d = ctrl+d`。也可以点上面两个「捕获按键」：先按本机要用的组合，再按远端要映射到的组合。`#` 开头是注释。"))
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(state.keyMappingSummary)
-                    .font(.caption2)
-                    .foregroundStyle(state.keyMappingSummary.contains("无法解析") ? .orange : .secondary)
+                Hint(L("写法：`cmd+shift+z = ctrl+y`，一行一条，`#` 开头是注释。也可以点上面的「捕获本机组合」「捕获远端组合」，两边都按完会自动落成一行。"))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.top, 2)
@@ -1051,7 +1094,7 @@ struct ContentView: View {
     // MARK: - 状态 / 权限
 
     private var statusSection: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        Card(title: L("连接状态"), icon: "bolt.horizontal") {
             if state.captureOK && state.axTrusted && state.inputMonitoringOK {
                 // 一切正常时压成一行，把垂直空间留给别的内容
                 HStack(spacing: 6) {
@@ -1150,11 +1193,153 @@ func mwbAdvSkipped(_ name: String) -> Bool {
     return raw.split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == name }
 }
 
+/// 分组标题。
+///
+/// 【改动理由】原来只是一行 semibold 文字，和下面的控件之间没有任何视觉锚点 ——
+/// 面板里 5~8 个分组连成一片，扫读时得逐行读字才知道"这一段到哪结束"。
+/// 左侧加一条 3pt 的强调色竖条后，视线可以只顺着竖条跳读，成本低很多。
+/// 高度不变（11pt），不会把已有版式撑高。
 private struct SectionTitle: View {
+    let text: String
+    var icon: String?
+    init(_ text: String, icon: String? = nil) {
+        self.text = text
+        self.icon = icon
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(Color.accentColor.opacity(0.75))
+                .frame(width: 3, height: 11)
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Text(text).font(.system(size: 11.5, weight: .semibold))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// 一组相关控件的卡片容器。
+///
+/// 用 `Color.primary.opacity(...)` 而不是写死灰/白：浅色模式下是"淡灰底"，
+/// 深色模式下自动变成"淡白高光"，一套代码两种主题都不会出现"深色里一块白板"。
+private struct Card<Content: View>: View {
+    let title: String
+    let icon: String
+    /// 标题栏右侧的补充信息（如「2×2」）。卡片头部本来就有一个 Spacer，
+    /// 这些短标签贴在同一行，比在正文里再单开一行省高度。
+    let trailing: String?
+    @ViewBuilder var content: Content
+
+    init(title: String, icon: String, trailing: String? = nil,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.icon = icon
+        self.trailing = trailing
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 13)
+                Text(title).font(.system(size: 11.5, weight: .semibold))
+                Spacer(minLength: 0)
+                if let trailing {
+                    Text(trailing)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            content
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+        )
+    }
+}
+
+/// 「标签 + 滑块 + 右对齐数值」的统一行。
+///
+/// 指针页原来手抄了 6 份同样的 HStack：标签宽度 84、数值宽度 46 各写一遍。
+/// 抽出来之后数值列宽一致（滑块终点对齐，扫读时不用左右跳），
+/// 以后加参数也只改一行。
+private struct SliderRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var step: Double = 1
+    let format: (Double) -> String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+                .frame(width: 84, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            Slider(value: $value, in: range, step: step)
+            Text(format(value))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .trailing)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(format(value))
+    }
+}
+
+/// 说明文字。
+///
+/// 统一成 10.5pt + secondary + 行距 1.5：原来说明文字混用 `.caption`
+/// 和正文同级字号，视觉上和控件标签打架，一页里出现四五段就会显得"糊成一片"。
+private struct Hint: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text).font(.caption).fontWeight(.semibold).foregroundStyle(.primary)
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.secondary)
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// 「标签 …… 开关」的统一行。
+///
+/// 【为什么不直接用 `Toggle(标题, isOn:)`】默认布局把开关**紧贴在文字后面**，
+/// 于是同一页里开关的 x 位置随标签长度左右乱跳，右侧留白也不一致。
+/// 面板里一列开关参差不齐时，扫读成本很高。这里把开关固定推到右边缘，
+/// 与 `SliderRow` 的数值列形成同一条视觉右基线。
+/// 跨文件共用（`MouseMappingView` 里也有开关），所以不加 `private`。
+struct ToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

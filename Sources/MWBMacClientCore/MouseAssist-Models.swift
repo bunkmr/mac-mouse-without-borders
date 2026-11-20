@@ -184,6 +184,15 @@ struct AppSettings: Codable, Equatable {
     var scrollReverseHorizontal: Bool = false
     /// 是否也让触控板滚动手势受本 App 影响（默认否：只处理外接鼠标/轨迹球的滚轮）
     var scrollAffectsTrackpad: Bool = false
+    /// 自适应增益：慢滚收敛到 1:1（保精度），快滚才放大到 `scrollSpeed`。
+    /// 关掉 = 固定倍数（老行为）。
+    /// 自适应增益：慢滚收敛到 1:1（便于精确停行）、快滚才放到 `scrollSpeed`。
+    ///
+    /// 【为什么默认关】这正是它和"滚得不够多"直接冲突的地方 ——
+    /// 平常那种一格一格的阅读式滚动，速率只有 5~10 行/秒，曲线会把它按 1:1 处理，
+    /// 于是用户勾上之后的第一感受是「怎么还跟以前一样慢」。它适合的是
+    /// 「既要微调又要快速扫」的场景，得由用户自己在明白代价后打开。
+    var scrollAdaptive: Bool = false
 
     // MARK: - 构造 / 解码
 
@@ -215,6 +224,7 @@ struct AppSettings: Codable, Equatable {
         scrollReverseVertical = try c.decodeIfPresent(Bool.self, forKey: .scrollReverseVertical) ?? d.scrollReverseVertical
         scrollReverseHorizontal = try c.decodeIfPresent(Bool.self, forKey: .scrollReverseHorizontal) ?? d.scrollReverseHorizontal
         scrollAffectsTrackpad = try c.decodeIfPresent(Bool.self, forKey: .scrollAffectsTrackpad) ?? d.scrollAffectsTrackpad
+        scrollAdaptive = try c.decodeIfPresent(Bool.self, forKey: .scrollAdaptive) ?? d.scrollAdaptive
     }
 
     // MARK: - 派生

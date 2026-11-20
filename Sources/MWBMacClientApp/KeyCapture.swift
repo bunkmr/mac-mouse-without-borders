@@ -148,6 +148,12 @@ struct ChordCaptureButton: View {
     /// ⚠️ 属性声明顺序 = 合成 init 的参数顺序，而**闭包参数必须在最后**，
     /// 否则调用处 `ChordCaptureButton(target: x) { … }` 的尾随闭包匹配不上。
     var compact = true
+    /// 非 compact 时按钮上的文字。
+    ///
+    /// 【为什么需要】自定义映射区并排放着两个捕获按钮，原先都写死「捕获按键」——
+    /// 用户看不出哪个是「本机组合」、哪个是「远端组合」，只能靠猜顺序。
+    /// 现在由调用方各自给出标签（「捕获本机组合」/「捕获远端组合」）。
+    var label: String? = nil
     /// 捕获到的组合键串（如 `cmd+shift+z`）。
     let onCaptured: (String) -> Void
 
@@ -163,7 +169,8 @@ struct ChordCaptureButton: View {
                     .font(.system(size: 10))
                     .foregroundStyle(active ? .red : .primary)
                 if !compact {
-                    Text(active ? (engine.preview.isEmpty ? "按键…" : engine.preview) : "捕获按键")
+                    Text(active ? (engine.preview.isEmpty ? "按键…" : engine.preview)
+                                : (label ?? "捕获按键"))
                         .font(.system(size: 10))
                 } else if active && !engine.preview.isEmpty {
                     Text(engine.preview).font(.system(size: 10, design: .monospaced))

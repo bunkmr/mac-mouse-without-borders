@@ -907,6 +907,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popover = NSPopover()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 离屏版式自检用：`MWB_RENDER_DARK=1` 强制深色外观。
+        //
+        // 【为什么需要】本项目所有颜色都走语义色（.primary/.secondary/Color.primary.opacity），
+        // 一旦哪里写死了 light 系的灰，浅色下看不出来、深色下就是"一块白板"。
+        // 但系统外观没法靠环境变量改，只能在这里显式设 NSApp.appearance ——
+        // 不设这个变量时**完全不执行**，对正常使用零影响。
+        if ProcessInfo.processInfo.environment["MWB_RENDER_DARK"] != nil {
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
         NSApp.setActivationPolicy(.accessory)   // 纯菜单栏应用，不占 Dock
         installMainMenu()
 
@@ -914,12 +923,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 跨屏时自动让路 —— 远端位移由 HID 原始数据驱动，本机改写会打架。
         MouseAssistEngine.shared.onStatus = { [weak self] s in self?.state.appendLog("[指针] " + s) }
         MouseAssistEngine.shared.start(remoteActive: { InputController.shared.isControllingRemote })
+        // tap 是在独立线程上异步建立的，启动瞬间还看不到结果 —— 延迟一拍把它打成一行日志。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.state.appendLog("[指针] 事件监听：" + MouseAssistEngine.shared.pointerDiagnostics)
+        }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = item.button {
             btn.image = menuIcon()
             btn.image?.isTemplate = true
-            btn.toolTip = "Mouse Without Borders"
+            btn.toolTip = "鼠标助手"
             btn.action = #selector(togglePopover(_:))
             btn.target = self
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])

@@ -374,7 +374,37 @@ public final class InputController {
     // MARK: - 屏幕跨越状态机
 
     /// true = 控制权已交给远端（Windows），本地光标钉在边缘，事件全部转发。
-    public private(set) var isControllingRemote = false
+    ///
+    /// 【为什么要加锁】写入方是**捕获线程**（跨屏切换发生在 tap 回调里），
+    /// 读取方除了捕获线程自己，还有：
+    ///   · 助手的曲线/滚轮 tap —— 现在挂在**独立线程**（ButtonEngine），每帧都要问一次；
+    ///   · 主线程的界面与定时器；
+    ///   · 网络接收线程（收对端包时会判断）。
+    /// 原先是一个裸 Bool，跨线程读写属于数据竞争（UB）。arm64 上不会撕裂，
+    /// 所以实测"看起来正常"，但这是运气而不是保证：编译器有权把循环里的读提到外面，
+    /// 于是「已经跨屏了，助手还在改本机曲线」这类问题会随机出现且极难复现。
+    /// 用一把短锁包住 —— 每帧一次加解锁约几十纳秒，相对一次 tap 回调可以忽略。
+    private let remoteStateLock = NSLock()
+    private var _isControllingRemote = false
+
+    public var isControllingRemote: Bool {
+        remoteStateLock.lock()
+        defer { remoteStateLock.unlock() }
+        return _isControllingRemote
+    }
+
+    /// 唯一写入口。所有切换都必须走这里，别再直接赋值（否则锁形同虚设）。
+    ///
+    /// 【为什么叫 store 而不是 set】类里还有一个对外的
+    /// `setControllingRemote(_:reason:)`（带默认参数），两者若同名，
+    /// 单参调用会靠"少用默认参数者优先"来解析 —— 这条规则对读代码的人不可见，
+    /// 一旦哪天真被解析到另一个重载上，状态机会在没有任何报错的情况下少走一步。
+    /// 名字分开，语义就写在调用处。
+    private func storeControllingRemote(_ value: Bool) {
+        remoteStateLock.lock()
+        _isControllingRemote = value
+        remoteStateLock.unlock()
+    }
     /// 触发切换的本机边缘（Windows 屏幕的相对位置）。
     public var switchEdge: SwitchEdge = .right
 
@@ -700,7 +730,7 @@ public final class InputController {
     /// 一旦处于解耦状态而进程又没恢复它，用户的光标就再也推不动了。
     public func releaseCursor() {
         if isControllingRemote {
-            isControllingRemote = false
+            storeControllingRemote(false)
             onSwitchChanged?(false)
         }
         // 断开/退出时同样要清掉对端可能残留的「按住」状态。
@@ -1378,7 +1408,7 @@ public final class InputController {
         lockMaxDeviation = 0
         tapDisabledCount = 0
         assocReassertCount = 0
-        isControllingRemote = true
+        storeControllingRemote(true)
         onSwitchChanged?(true)
         engageCursorLock()
         startLockTimer()
@@ -3034,7 +3064,7 @@ public final class InputController {
             case .bottom: virtualRemote = CGPoint(x: 32767, y: 0)                // 从对端上边缘进入
             }
         }
-        isControllingRemote = true
+        storeControllingRemote(true)
         // 新一轮控制开始：可见性采样归零，心跳/自检报的就是「这一场」的占比。
         resetCursorVisibilitySamples()
         lastLocalPoint = loc ?? lastLocalPoint
@@ -3177,7 +3207,7 @@ public final class InputController {
 
     private func leaveRemote(restoreCursor: Bool, reason: String = "", releaseButtons: Bool = true) {
         guard isControllingRemote else { return }
-        isControllingRemote = false
+        storeControllingRemote(false)
 
         // 先补发鼠标抬起，再切状态：保证 Windows 不会残留按住的键。
         // ⚠️ 唯一的例外是文件拖放（releaseButtons=false）：那时补发抬起会让 Windows

@@ -148,21 +148,18 @@ struct MouseMappingSection: View {
 
             if !mwbMouseSkipped("toggles") {
                 Divider()
-                Toggle(L("按键号 3/4 互换（后退键被识别成前进时勾选）"),
-                       isOn: $state.swapSideButtons)
-                    .font(.caption)
+                ToggleRow(title: L("按键号 3/4 互换（后退键被识别成前进时勾选）"),
+                          isOn: $state.swapSideButtons)
                     // 编号口径那段有 5 行，正文放不下（面板可用高度只有 ~624pt），
                     // 而它只在"键号真的反了"时才会看 → 收进 tooltip。
                     .help(Self.numberingHint)
 
                 Divider()
                 Text(L("滚轮方向反转（Mac「自然滚动」与 Windows 正负相反，两个方向独立）"))
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                HStack(spacing: 14) {
-                    Toggle(L("本机 → Windows"), isOn: $state.scrollReverseToRemote).font(.caption)
-                    Toggle(L("Windows → 本机"), isOn: $state.scrollReverseFromRemote).font(.caption)
-                    Spacer()
-                }
+                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ToggleRow(title: L("本机 → Windows"), isOn: $state.scrollReverseToRemote)
+                ToggleRow(title: L("Windows → 本机"), isOn: $state.scrollReverseFromRemote)
             }
         }
     }

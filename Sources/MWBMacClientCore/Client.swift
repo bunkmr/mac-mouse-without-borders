@@ -119,6 +119,12 @@ public final class MWBClient {
 
     /// 鼠标移动包的「最新值信箱」（见 `MouseMoveMailbox.swift`）。
     let mouseMailbox = MouseMoveMailbox()
+    /// **必须保序**的包（按键 / 滚轮）的待发队列（见 `OrderedOutbox.swift`）。
+    ///
+    /// 移动包可以"只留最新一帧"，按键和滚轮不行：丢一个 UP 会让对端键位卡住，
+    /// 丢一个滚轮刻度会让用户觉得"滚了没反应"。但同样不能在 tap 回调里同步写 socket
+    /// （阻塞写 + 链路尖峰 = 整个输入流停顿）。所以给它一条有序队列 + 同一条发送线程。
+    let outbox = OrderedOutbox()
     /// 移动包是否走**异步合流**（默认开）。
     ///
     /// `MWB_MOUSE_ASYNC=0` 关掉它 → 回到"在事件 tap 回调里同步写 socket"的老行为。
@@ -186,15 +192,19 @@ public final class MWBClient {
                 //   而日志里"鼠标包发送率"照样 100Hz+（那个数统计的是"造帧"，不是"发帧"）。
                 // 定时唤醒后，上面两种情形最多各自多滞后 0.2s，且早晚会自己好。
                 _ = s0.mouseMailboxSignal.wait(timeout: .now() + Self.mouseSenderIdlePoll)
-                // 一次唤醒把信箱取干：取的永远是"当下最新"的那一帧，
-                // 中间被顶掉的帧不会发出去（这正是省 CPU 的地方）。
-                while let s = self, s.mouseSenderGeneration == gen,
-                      let p = s.mouseMailbox.takeLatest() {
+                // 一次唤醒把两个队列取干。
+                //
+                // ★ 取用顺序：**先信箱、后 outbox**。这是顺序正确的关键：
+                //   移动包只有在 outbox 为空时才进信箱，所以信箱里那一帧一定
+                //   排在 outbox 所有包之前；反过来先取 outbox 就会让「后发生的移动」
+                //   插到「先发生的按键」前面（拖拽断裂的老问题会重现）。
+                while let s = self, s.mouseSenderGeneration == gen {
+                    guard let p = s.mouseMailbox.takeLatest() ?? s.outbox.takeFirst() else { break }
                     if case .failure(let e) = s.connection.send(p) {
                         s.handleSendFailure(e)
-                        // 失败时信箱里可能还压着更新的一帧：补一次信号。
+                        // 失败时两个队列里可能还有活：补一次信号。
                         // （即使漏了，上面的定时唤醒也会兜住；这里只是把延迟压到最小。）
-                        if s.mouseMailbox.isPending { s.mouseMailboxSignal.signal() }
+                        if s.mouseMailbox.isPending || s.outbox.isPending { s.mouseMailboxSignal.signal() }
                         break               // 链路有问题时别再闷头发，交给看门狗
                     }
                     s.sendFailStreak = 0
@@ -212,6 +222,7 @@ public final class MWBClient {
     private func stopMouseMoveSender() {
         mouseSenderGeneration += 1           // 旧线程看到代号变了就退出
         mouseMailbox.discardPending()        // 过期的位置不要再打扰对端
+        outbox.discardPending()              // 迟到很久的点击/滚轮同理
         mouseMailboxSignal.signal()          // 让阻塞在 wait 上的线程醒来看一眼代号
         mouseSenderThread = nil
     }
@@ -241,7 +252,7 @@ public final class MWBClient {
     func checkMouseSenderHealth(now: Date = Date()) {
         let deliveredAgo = now.timeIntervalSince(mouseDeliveredAt)
         let handledAgo = now.timeIntervalSince(mouseStallHandledAt)
-        guard MouseSenderSupervisor.shouldRestart(isPending: mouseMailbox.isPending,
+        guard MouseSenderSupervisor.shouldRestart(isPending: mouseMailbox.isPending || outbox.isPending,
                                                  deliveredAgo: deliveredAgo,
                                                  linkDead: linkDead,
                                                  handledAgo: handledAgo) else { return }
@@ -278,9 +289,10 @@ public final class MWBClient {
         t.setEventHandler { [weak self] in
             guard let self else { return }
             guard self.input.isControllingRemote else {
-                // 控制权在本机时，信箱里压着的旧位置属于正常残留（没人该发它）——
-                // 顺手丢掉，免得下一轮控制刚开始就先把一帧陈坐标甩给对端。
+                // 控制权在本机时，两个队列里压着的旧包属于正常残留（没人该发它）——
+                // 顺手丢掉，免得下一轮控制刚开始就先把一帧陈坐标/陈旧点击甩给对端。
                 self.mouseMailbox.discardPending()
+                self.outbox.discardPending()
                 return
             }
             self.checkMouseSenderHealth()
@@ -1053,20 +1065,31 @@ public final class MWBClient {
                     : "vk=0x\(String(format: "%x", packet.keyVk)) flags=\(packet.keyFlags)"
                 self.log("[MWB] → \(packet.type) \(detail)")
             }
-            // ★ 鼠标**移动**包走信箱（异步、只留最新一帧），**绝不在这里同步写 socket**。
+            // ★ 绝不在 tap 回调里同步写 socket。
             //
-            // 【为什么必须分开】这个闭包是在 **CGEventTap 回调线程**上跑的（移动包直接来自
-            //  `handleMouseMoved`），也在**主线程**上跑（5ms 补发定时器）。而 `connection.send`
+            // 【为什么】这个闭包是在 **CGEventTap 回调线程**上跑的（移动/滚轮/按键
+            //  都来自那里），也在**主线程**上跑（5ms 补发定时器）。而 `connection.send`
             //  最终是 `CFWriteStreamWrite` —— 阻塞写，写超时 2s。放在这里意味着：
-            //    · 链路一抖（本机 WiFi 实测每 500ms 一次 60~85ms 尖峰），tap 回调就被同步写卡住，
-            //      系统在等我们返回 → **整个输入流一起停顿**（"跨屏一顿一顿、不跟手"的根因之一）；
+            //    · 链路一抖（本机 WiFi 实测每 500ms 一次 60~85ms 尖峰），tap 回调就被
+            //      同步写卡住，系统在等我们返回 → **整个输入流一起停顿**
+            //      （"跨屏一顿一顿、不跟手"的根因之一）；
             //    · 主线程被卡住时，连"补发最后一帧"的定时器、面板刷新都会一起停。
-            //  移动包的位置是幂等的，合并掉过期帧没有任何副作用；点击/滚轮/按键包则照旧
-            //  同步发出（它们必须保序、不能丢，而且速率是人的手速，不构成压力）。
-            if self.mouseAsyncSend,
-               packet.type == .mouse, packet.mouseFlags == InputController.mouseMoveFlag {
-                // 只有"空 → 非空"这一次要唤醒发送线程：信箱非空时它本来就会一直取。
-                if !self.mouseMailbox.submit(packet) { self.mouseMailboxSignal.signal() }
+            //
+            // 【分两路，因为两类包的语义不同】
+            //   · 移动包幂等 → 信箱只留最新一帧（省 CPU、永远发最新的位置）；
+            //   · 按键/滚轮必须保序且不能丢 → 有序队列（FIFO，相邻同类就地合并）。
+            //   两者共用同一条发送线程；取用顺序是「先信箱后队列」，保证
+            //   outbox 里那些**先发生**的包不会被后来的移动包插队。
+            if self.mouseAsyncSend {
+                if packet.type == .mouse, packet.mouseFlags == InputController.mouseMoveFlag {
+                    // outbox 忙时移动包也排队：否则信箱会被优先取走，
+                    // 后发生的移动就插到了先发生的 DOWN 前面（拖拽又会断）。
+                    if !self.outbox.submitMoveIfBusy(packet) {
+                        if !self.mouseMailbox.submit(packet) { self.mouseMailboxSignal.signal() }
+                    }
+                } else if self.outbox.submit(packet) {
+                    self.mouseMailboxSignal.signal()
+                }
                 return
             }
             // 发送失败：交给看门狗统一处理（限流打日志；连续失败则判定链路死亡、

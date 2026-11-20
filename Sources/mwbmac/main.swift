@@ -180,6 +180,19 @@ if args.count > 1 && args[1] == "--mouse-sender-supervisor-selftest" {
     exit(fails.isEmpty ? 0 : 2)
 }
 
+// ---- 有序待发队列：离线纯逻辑断言 ----
+//
+// 【回归对象】按键/滚轮从「tap 回调里同步写 socket」改成「进有序队列、由发送线程发」。
+// 顺序一旦出错，最典型的症状就是「跨屏拖拽到一半断开」（DOWN 被后来的 MOVE 顶到后面）。
+// 这类问题在真机上极难复现，必须把顺序钉死在断言里。
+if args.count > 1 && args[1] == "--outbox-selftest" {
+    let (pass, total, fails) = OrderedOutbox.selfTest()
+    print("有序待发队列自测")
+    for f in fails { print("  ✗ \(f)") }
+    print("\n结果: \(pass)/\(total) 通过")
+    exit(fails.isEmpty ? 0 : 2)
+}
+
 // ---- 入站静默判据（半开连接看门狗）：离线纯逻辑断言 ----
 //
 // 【回归对象】2026-10-08「Windows 睡眠恢复后 App 显示已连接、鼠标却跨不过去」。

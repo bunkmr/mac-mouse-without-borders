@@ -98,6 +98,7 @@ public final class MouseAssistEngine {
         public var scrollReverseVertical: Bool
         public var scrollReverseHorizontal: Bool
         public var scrollAffectsTrackpad: Bool
+        public var scrollAdaptive: Bool
         public var strategyName: String
         public var isEnabled: Bool
 
@@ -105,7 +106,8 @@ public final class MouseAssistEngine {
                     linearGain: Double, progressiveMaxGain: Double, progressiveExponent: Double,
                     scrollEnabled: Bool, scrollSpeed: Double,
                     scrollReverseVertical: Bool, scrollReverseHorizontal: Bool,
-                    scrollAffectsTrackpad: Bool, strategyName: String, isEnabled: Bool) {
+                    scrollAffectsTrackpad: Bool, scrollAdaptive: Bool,
+                    strategyName: String, isEnabled: Bool) {
             self.sensitivity = sensitivity
             self.acceleration = acceleration
             self.curve = curve
@@ -117,6 +119,7 @@ public final class MouseAssistEngine {
             self.scrollReverseVertical = scrollReverseVertical
             self.scrollReverseHorizontal = scrollReverseHorizontal
             self.scrollAffectsTrackpad = scrollAffectsTrackpad
+            self.scrollAdaptive = scrollAdaptive
             self.strategyName = strategyName
             self.isEnabled = isEnabled
         }
@@ -134,6 +137,7 @@ public final class MouseAssistEngine {
                         scrollReverseVertical: settings.scrollReverseVertical,
                         scrollReverseHorizontal: settings.scrollReverseHorizontal,
                         scrollAffectsTrackpad: settings.scrollAffectsTrackpad,
+                        scrollAdaptive: settings.scrollAdaptive,
                         strategyName: settings.activeStrategyName,
                         isEnabled: settings.isEnabled)
     }
@@ -170,14 +174,22 @@ public final class MouseAssistEngine {
         s.scrollReverseVertical = snap.scrollReverseVertical
         s.scrollReverseHorizontal = snap.scrollReverseHorizontal
         s.scrollAffectsTrackpad = snap.scrollAffectsTrackpad
+        s.scrollAdaptive = snap.scrollAdaptive
         s.activeStrategyName = snap.strategyName
         s.isEnabled = snap.isEnabled
         update(s)
     }
 
+    /// 启动后给日志用的一行诊断：事件 tap 挂在哪条线程、监听什么、参数是否写进去了。
+    ///
+    /// 排查「面板一开鼠标就发涩」「改了曲线没反应」这类问题时，
+    /// 先看这一行能直接排掉一半可能（tap 没起来 / 还在主线程 / 掩码不对）。
+    public var pointerDiagnostics: String {
+        buttons.diagnostics + " | 待还原=\(store.pendingRestore ? "是" : "否")"
+    }
+
     /// 界面改设置后调用：存盘 + 立即生效。
-    func update(_ new: AppSettings) {
-        settings = new
+    func update(_ new: AppSettings) {        settings = new
         store.save(new)
         buttons.updateSettings(new)
 

@@ -4,10 +4,29 @@ import CoreGraphics
 import ApplicationServices
 
 /// 通过 CGEventTap 识别中键与自定义按键，并执行映射动作。
+///
+/// 【为什么挂独立线程，而不是主 RunLoop】
+/// 这个 tap 处理的是**每一次**鼠标移动 / 每一个滚轮刻度。挂在主 RunLoop 上意味着：
+/// 主线程只要在忙（SwiftUI 重绘、状态栏菜单展开、日志刷文本、文件对话框…），
+/// 事件就得排队等 —— 表现是「面板一开着，指针就发涩、滚轮一顿一顿」。
+/// 而 MWB 自己的 tap 一直是挂独立线程的，两个 tap 分层（设备层→会话层）本该互不干扰，
+/// 结果却因为这一条被主线程串起来，等于把 MWB 的优势吃掉了。
+///
+/// 现在与 MWB 对齐：专属 `Thread` + 自己的 RunLoop，`userInteractive` 优先级。
+/// 由此带来的约束：**所有 tap 内部状态只允许在该线程访问**（见下方「事件级改写用到的状态」），
+/// 跨线程的只有 `settings`（有锁）、`isRemoteActive`（内部已加锁）、
+/// `suppressedButtons`（有锁）和 tap 句柄本身（`tapStateLock`）。
 final class ButtonEngine {
+
+    // MARK: - tap 生命周期（跨线程，受 tapStateLock 保护）
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var eventThread: Thread?
+    private var eventRunLoop: CFRunLoop?
+    private var threadGeneration = 0
+    private let tapStateLock = NSLock()
+
     private var settings: AppSettings
     private let settingsLock = NSLock()
     /// 需要吞掉的按下（动作已执行，阻止原始点击传到系统）
@@ -21,8 +40,9 @@ final class ButtonEngine {
 
     // MARK: 事件级改写用到的状态
     //
-    // 这些状态全部**只在主线程的 tap 回调里**访问（tap 挂的是主 RunLoop），
-    // 所以不需要额外的锁。
+    // ⚠️ 这些状态**只在事件线程的 tap 回调里**访问，所以不需要锁。
+    //    谁要是在主线程读它们（比如为了做界面回显），必须自己加同步 ——
+    //    否则又是一处「看着能跑、偶尔算错」的跨线程读写。
 
     /// 上一次「我们发出去」的光标位置。用于判断这一帧的原始位移——
     /// 注意基线必须是**输出位置**而不是输入位置：事件被改写后，系统光标停在
@@ -39,12 +59,16 @@ final class ButtonEngine {
     /// 滚轮的小数累积器（垂直 / 水平）
     private var scrollAccY: Double = 0
     private var scrollAccX: Double = 0
+    /// 滚轮速度估计（行/秒，低通滤波后）。自适应曲线据此决定增益。
+    private var scrollRateSmoothed: Double = 0
+    private var scrollLastTimestamp: UInt64 = 0
 
     /// 当前 tap 是否需要监听移动 / 滚动事件（用于按需重建 tap，避免无谓开销）
     private var wantsMoveEvents = false
     private var wantsScrollEvents = false
 
-    /// 滚轮改写回调（给菜单栏显示状态用，做了节流）
+    /// 滚轮改写回调（给菜单栏显示状态用，做了节流）。**在事件线程调用**，
+    /// 上层若要碰 UI 必须自己切回主线程。
     var onScrollAdjusted: (() -> Void)?
 
     /// 是否正处于「控制远端」状态。
@@ -53,6 +77,7 @@ final class ButtonEngine {
     ///   · 曲线改写的基线是「上次输出位置」，此时读到的是锚点，算出来的位移毫无意义；
     ///   · 远端位移已由 HID 原始数据 + 标定单独驱动，这里再改写只会和锁定打架。
     /// 返回 true 时本引擎对所有事件直接放行，一个字节都不改。
+    /// **这个闭包会在事件线程被每帧调用**，实现方必须保证线程安全。
     var isRemoteActive: (() -> Bool)?
 
     private var lastScrollNotify: CFAbsoluteTime = 0
@@ -84,12 +109,92 @@ final class ButtonEngine {
         onButtonDetected = callback
     }
 
-    var isRunning: Bool { eventTap != nil }
+    var isRunning: Bool {
+        tapStateLock.lock()
+        defer { tapStateLock.unlock() }
+        return eventTap != nil
+    }
+
+    /// 给日志用的一句话：tap 挂在哪条线程、监听了什么、有没有起来。
+    ///
+    /// 【为什么值得单独暴露】「tap 悄悄没建起来」和「建起来了但挂在主线程上」
+    /// 在功能上表现完全不同（前者完全不生效，后者是"面板一开就发涩"），
+    /// 但界面上都只是"设置好像没反应"。留一行可读的诊断，比事后猜要划算。
+    var diagnostics: String {
+        tapStateLock.lock()
+        let alive = eventTap != nil
+        let threadName = eventThread?.name ?? "-"
+        tapStateLock.unlock()
+        settingsLock.lock()
+        let m = wantsMoveEvents, s = wantsScrollEvents
+        settingsLock.unlock()
+        let listening = [m ? "移动" : nil, s ? "滚轮" : nil].compactMap { $0 }
+        return "tap=\(alive ? "已建立" : "未建立") 线程=\(threadName) "
+             + "监听=\(listening.isEmpty ? "无（曲线与滚轮都关，不拦任何事件）" : listening.joined(separator: "+"))"
+             + (lastStartError.map { " ⚠️ \($0)" } ?? "")
+    }
 
     // MARK: - 生命周期
 
     func start() {
-        guard eventTap == nil else { return }
+        tapStateLock.lock()
+        let alreadyRunning = eventThread != nil
+        tapStateLock.unlock()
+        guard !alreadyRunning else { return }
+
+        threadGeneration += 1
+        let gen = threadGeneration
+        let t = Thread { [weak self] in self?.eventThreadMain(generation: gen) }
+        t.name = "TrackballAssistTap"
+        // 与 MWB 的捕获线程同级：这条线程直接决定指针/滚轮的跟手程度，
+        // 不能排在后台任务后面等 CPU。
+        t.qualityOfService = .userInteractive
+        t.stackSize = 512 * 1024
+
+        tapStateLock.lock()
+        eventThread = t
+        tapStateLock.unlock()
+        t.start()
+    }
+
+    /// 事件线程主函数：建 tap → 跑 RunLoop → 退出时拆 tap。
+    private func eventThreadMain(generation gen: Int) {
+        let rl = CFRunLoopGetCurrent()
+        tapStateLock.lock()
+        eventRunLoop = rl
+        tapStateLock.unlock()
+
+        // CFRunLoopRun 在没有任何 source 时会立刻返回，所以先塞一个空 source 保活。
+        // （tap 自己的 source 要等 tap 建好才有；建 tap 失败时也需要它把线程留住，
+        //   否则线程秒退，用户改了设置也不会自动恢复。）
+        var ctx = CFRunLoopSourceContext()
+        if let keepAlive = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx) {
+            CFRunLoopAddSource(rl, keepAlive, .commonModes)
+        }
+
+        createTapOnCurrentThread()
+
+        CFRunLoopRun()          // stop() 里的 CFRunLoopStop 会让它返回
+
+        destroyTapOnCurrentThread()
+        tapStateLock.lock()
+        if threadGeneration == gen {          // 别让旧线程清掉新线程的句柄
+            eventRunLoop = nil
+            eventThread = nil
+        }
+        tapStateLock.unlock()
+    }
+
+    private func createTapOnCurrentThread() {
+        tapStateLock.lock()
+        let exists = eventTap != nil
+        tapStateLock.unlock()
+        guard !exists else { return }
+
+        settingsLock.lock()
+        let wantMove = wantsMoveEvents
+        let wantScroll = wantsScrollEvents
+        settingsLock.unlock()
 
         // ★ 不订阅 otherMouseDown / otherMouseUp。
         //   按键映射统一由 MWB 那一套负责（它已支持「点按/按住滚动/按住拖动」
@@ -98,14 +203,14 @@ final class ButtonEngine {
         var mask: CGEventMask = 0
 
         // 指针曲线：需要接管移动与拖拽事件（拖拽不接管会出现「拖动窗口时手感突变」）
-        if wantsMoveEvents {
+        if wantMove {
             mask |= (1 << CGEventType.mouseMoved.rawValue)
             mask |= (1 << CGEventType.leftMouseDragged.rawValue)
             mask |= (1 << CGEventType.rightMouseDragged.rawValue)
             mask |= (1 << CGEventType.otherMouseDragged.rawValue)
         }
-        // 滚轮速度 / 反向
-        if wantsScrollEvents {
+        // 滚轮速度 / 反向 / 自适应
+        if wantScroll {
             mask |= (1 << CGEventType.scrollWheel.rawValue)
         }
 
@@ -132,27 +237,73 @@ final class ButtonEngine {
         }
 
         lastStartError = nil
-        eventTap = tap
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        if let source = runLoopSource {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        if let source {
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         }
         CGEvent.tapEnable(tap: tap, enable: true)
+
+        tapStateLock.lock()
+        eventTap = tap
+        runLoopSource = source
+        tapStateLock.unlock()
     }
 
-    func stop() {
-        if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        runLoopSource = nil
+    private func destroyTapOnCurrentThread() {
+        tapStateLock.lock()
+        let tap = eventTap
+        let source = runLoopSource
         eventTap = nil
+        runLoopSource = nil
+        tapStateLock.unlock()
+
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes) }
         suppressedLock.lock(); suppressedButtons.removeAll(); suppressedLock.unlock()
     }
 
+    func stop() {
+        tapStateLock.lock()
+        let rl = eventRunLoop
+        let thread = eventThread
+        tapStateLock.unlock()
+
+        guard let rl, let thread else { return }
+
+        // 先让事件线程自己把 tap 拆掉（CFMachPort 必须在它被创建的那条 RunLoop 上销毁），
+        // 再停 RunLoop。
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            self?.destroyTapOnCurrentThread()
+        }
+        CFRunLoopWakeUp(rl)
+        CFRunLoopStop(rl)
+
+        // 等它真的退出：不等的话，退出过程中的「先 stop 再 start」会短暂出现
+        // 两个线程两条 tap —— 一次移动被改写两遍，症状是「退出登录/切换时指针突然飞快」。
+        let deadline = Date().addingTimeInterval(2.0)
+        while !thread.isFinished && Date() < deadline {
+            usleep(2_000)
+        }
+    }
+
     func restart() {
-        stop()
-        start()
+        tapStateLock.lock()
+        let rl = eventRunLoop
+        tapStateLock.unlock()
+
+        guard let rl else {
+            // 线程还没起来（或已经退出），直接重来一遍
+            stop()
+            start()
+            return
+        }
+        // 重建必须在事件线程上做：RunLoop source 的增删对它自己那条线程才有意义。
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            guard let self else { return }
+            self.destroyTapOnCurrentThread()
+            self.createTapOnCurrentThread()
+        }
+        CFRunLoopWakeUp(rl)
     }
 
     // MARK: - 事件处理
@@ -160,7 +311,10 @@ final class ButtonEngine {
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         // tap 被系统禁用（超时/用户输入），自动恢复
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            tapStateLock.lock()
+            let tap = eventTap
+            tapStateLock.unlock()
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
 
@@ -420,19 +574,69 @@ final class ButtonEngine {
         let dirY = settings.scrollReverseVertical ? -1.0 : 1.0
         let dirX = settings.scrollReverseHorizontal ? -1.0 : 1.0
 
-        var detail = ""
-        if let d = applyScroll(event, axis: .vertical, gain: speed * dirY, continuous: continuous) {
+        // ── 自适应：慢滚保精度、快滚才放大 ──────────────────────────────
+        //
+        // 【解决的是什么】固定倍数有个两难：
+        //   · 调大 → 快速翻页很爽，但想精确停在某一行时，一格滚过去半屏；
+        //   · 调小 → 精确了，但翻长文档得一直搓滚轮。
+        // 人的实际操作是分段的：找位置时慢、扫内容时快。所以增益也该分段。
+        //
+        // 速率用「行/秒」算，参考阈值按外接滚轮的真实节奏定：
+        //   · 8 行/秒以下 = 慢慢搓（一格一格点）→ 增益收敛到 1.0，等于原厂手感；
+        //   · 45 行/秒以上 = 连续快滚 → 增益放到用户设定值；
+        //   中间用 smoothstep 过渡，避免在阈值附近抖动。
+        let adaptive = settings.scrollAdaptive
+        // ★ 这里算的是**最终总增益**，不是"在 speed 之上再加一层"。
+        //
+        // 踩过的坑（实测第一次就撞上）：写成 `gainScale = 1 + (speed-1)*n`
+        // 再乘 `speed`，等于 `speed × speed` —— 2.0× 档快滚实际变成了 4×，
+        // 而慢滚也没落到 1:1（仍是 2×），恰好把这个功能的两个承诺同时做反。
+        // 正确形态：慢滚 → 1.0（原厂手感），快滚 → speed（用户设定值），中间平滑过渡。
+        var totalGain = speed
+        var rateText = ""
+        if adaptive {
+            let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let dtMs: Double = scrollLastTimestamp == 0
+                ? 8
+                : min(max(Double(now &- scrollLastTimestamp) / 1_000_000, 1), 300)
+            scrollLastTimestamp = now
+
+            let lines = abs(Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1)))
+                      + abs(Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2)))
+            let rate = lines / (dtMs / 1000)          // 行/秒
+            if scrollRateSmoothed == 0 {
+                scrollRateSmoothed = rate
+            } else {
+                scrollRateSmoothed = scrollRateSmoothed * 0.6 + rate * 0.4
+            }
+
+            let slowRef = 8.0, fastRef = 45.0
+            let n0 = min(max((scrollRateSmoothed - slowRef) / (fastRef - slowRef), 0), 1)
+            let n = n0 * n0 * (3 - 2 * n0)            // smoothstep
+            totalGain = 1 + (speed - 1) * n
+            rateText = String(format: "速率%.0f行/秒 增益%.2f ", scrollRateSmoothed, totalGain)
+        } else {
+            scrollLastTimestamp = 0
+            scrollRateSmoothed = 0
+        }
+
+        var detail = rateText
+        if let d = applyScroll(event, axis: .vertical, gain: totalGain * dirY, continuous: continuous) {
             detail += "V:" + d + " "
         }
-        if let d = applyScroll(event, axis: .horizontal, gain: speed * dirX, continuous: continuous) {
+        if let d = applyScroll(event, axis: .horizontal, gain: totalGain * dirX, continuous: continuous) {
             detail += "H:" + d + " "
         }
 
-        if !detail.isEmpty, let notify = onScrollAdjusted {
+        // 诊断日志**不能挂在回调上**：`onScrollAdjusted` 目前没有任何调用方赋值，
+        // 而旧的写法是 `if !detail.isEmpty, let notify = onScrollAdjusted { … debugLog … }`，
+        // 于是"滚轮到底有没有被改写"这个最关键的事实一行都落不了盘 ——
+        // 排查时只能靠猜。改成：日志与回调各自独立，节流仍共用同一个时间戳。
+        if !detail.isEmpty {
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastScrollNotify > 0.5 {
                 lastScrollNotify = now
-                notify()
+                onScrollAdjusted?()
                 debugLog("滚轮改写 ×\(speed) 反向V=\(settings.scrollReverseVertical) 连续=\(continuous) \(detail)")
             }
         }
