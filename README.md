@@ -20,7 +20,8 @@
 | 包编解码 (32/64 字节) | ✅ | 逐字节对齐 PowerToys `App/Core`；4 字节 `Type`、16 字节联合区、32 字节机器名 |
 | 鼠标注入 (移动/按键/滚轮) | ✅ | `CGEventPost`（需辅助功能/输入监控授权） |
 | 键盘注入 | ✅ | Windows VK → Mac keycode 映射 |
-| 本地输入捕获（反向控制 Win） | ✅ | `CGEventTap`（需授权） |
+| 本地输入捕获（反向控制 Win） | ✅ | `CGEventTap`（需授权）。**内建触控板同样可跨屏**（2026-11-23，见下文） |
+| 触控板驱动远端 | ✅ | 触控板与鼠标**分别取原始位移、分别标定**（`RawPointerSource`），互不干扰 |
 | 光标锁定 / 边缘切换 | ✅ | 控制远端时**隐藏**本机光标（`CGDisplayHideCursor` + **私有属性 `SetsCursorInBackground` 解锁**，100Hz 事件级重申）+ 事件坐标改写钉在锚点；判据 `CGCursorIsVisible()`，自检实测 **隐藏采样 100%、最大偏移 0px**；详见下文 |
 | 剪贴板文本同步 | ✅ | 双通道：`ClipboardText(124)` 分片 + 变化通知 `Clipboard(69)` |
 | **文件拖放（Mac → Windows）** | ✅ | 主通道发 `ClipboardDragDrop(70)`+`ClipboardDragDropOperation(75)`，再补发远端鼠标抬起；对端回连本机 15100 拉文件 |
@@ -348,6 +349,57 @@ macOS 捕获/注入全局输入需要：
 > ⚠️ 只有**按键号 ≥ 2**（中键及以上）能被映射。左 / 右键**刻意不接管** ——
 > 真接管了用户会发现「点了没反应」，而且极难自救。
 
+## 内建触控板跨屏（2026-11-23）
+
+**现象**：外接鼠标跨屏完全正常；用 MacBook 内建触控板把光标推到边缘后，
+Windows 光标只出现在屏幕最边上，往里一点都走不动。
+
+**根因**（两个叠加）：
+
+1. **原始位移源把触控板整体排除了。**
+   内建触控板在 HID 层同样以 `GenericDesktop / Mouse` 身份出现
+   （`Apple Internal Keyboard / Trackpad`，transport=`SPI`，primary usage=`0x01/0x02`），
+   而旧实现的过滤条件是「`transport == "SPI"` 或产品名含 internal 就丢弃」，
+   于是触控板的 counts 一条都进不来。远端态的三级取数对它**全部失效**：
+   `delta` 恒 0 → `rawHID` 被排除 → `locΔ` 因光标被钉在锚点也恒 0。
+   表现就是「能跨过去、但只能贴在边缘」。
+2. **`matching = nil` 打开全部 HID 设备会失败。**
+   实测 `IOHIDManagerOpen` 返回 `kIOReturnInternalError (0xe00002c7)`，
+   而同一时刻独立进程用相同参数却成功 —— 与本进程内其它 HID 使用者冲突。
+   改为只匹配 `GenericDesktop / Mouse` 后恢复。
+
+**修复**：
+
+- `RawPointerSource` 改为**按设备分别记账**（`states[deviceKey]`）：
+  各自的 `pending`、三档速度标定桶、落盘比例、最近活跃时间。
+- 取数、换算、标定全部以**最近活跃设备**为准，绝不把鼠标的 counts 用触控板的比例换算
+  （两者 DPI 与系统加速曲线差很远，混用必然一台飞、一台爬）。
+- 标定落盘键分开：鼠标 `rawHIDCalib`，触控板 `rawHIDCalib.trackpad`。
+- 触控板冷启动没有历史样本时给 **0.5 点/count** 的保守兜底（攒到 6 个真实样本即被覆盖），
+  避免「第一次用触控板跨屏就一动不动」。
+
+**调参与排查**：
+
+```bash
+# 只认外接指针（退回旧行为，用于对照「手掌误触」一类问题）
+defaults write com.laozhao.mwb.rawhid rawHIDAcceptInternal -bool false
+
+# 查看触控板自己的标定值（第一次用请先在本机滑 3~5 秒采样）
+defaults read com.laozhao.mwb.rawhid rawHIDCalib.trackpad
+
+# 位移增益（两种设备同时生效）
+defaults write com.laozhao.mwb.rawhid rawHIDGain -float 1.5
+```
+
+日志关键行：
+`原始位移源活跃设备 → Apple Internal Keyboard / Trackpad（内建，沿用标定 0.xxx）`、
+`标定 0.xxx（Apple Internal Keyboard / Trackpad：慢… 中… 快…）`。
+
+> 说明：设备是**按最近活跃**切换的，鼠标与触控板交替使用时不会互相污染；
+> 若需要同时用（一只手鼠标、一只手触控板），位移会按最后一次活动的那台计算。
+
+---
+
 ## 已知限制 / 下一步
 
 1. **Windows → Mac 方向的文件拖放**：✅ **2026-09-14 实拖通过**（中文文件名、Windows 反斜杠路径均正确）。
@@ -416,12 +468,17 @@ MWBMacClient/
 │   │   ├── Crypto.swift            # PBKDF2 + AES-CBC + 魔数/校验和
 │   │   ├── Connection.swift        # 主通道连接 + 握手 + magic 自校准
 │   │   ├── Listener.swift          # 接受 Windows 回连（主通道）
-│   │   ├── InputController.swift   # CGEventTap / CGEventPost + 光标锁定
+│   │   ├── InputController.swift   # CGEventTap / CGEventPost + 光标锁定 + 边缘切换
+│   │   ├── RawPointerSource.swift  # ★ IOHID 原始位移（按设备分别标定，鼠标/触控板各自独立）
+│   │   ├── MouseMoveMailbox.swift  # 移动包信箱（合并/丢弃策略）
+│   │   ├── OrderedOutbox.swift     # 有序发送队列（保证 DOWN 先于 MOVE、滚轮不合并反向）
+│   │   ├── ScreenLayout.swift      # 屏幕矩形与边缘判定（唯一 AppKit→CG 换算入口）
 │   │   ├── ClipboardSync.swift     # 剪贴板文本分片收发
 │   │   ├── ClipboardChannel.swift  # ★ MWB 原生剪贴板/文件通道（ShakeHand/收发文件）
 │   │   ├── FileTransfer.swift      # 文件准备（打包）+ 对接原生通道
 │   │   ├── MachineMatrix.swift     # 机器矩阵同步
 │   │   ├── EdgeDropPanel.swift     # 屏幕边缘投放带
+│   │   ├── MouseAssist*.swift      # 本机指针增强（加速曲线 / 滚轮 / 侧键映射）
 │   │   └── Client.swift            # 总装：连线、包分发、拖放信令
 │   ├── mwbmac/             # 无界面测试/诊断入口
 │   │   └── main.swift

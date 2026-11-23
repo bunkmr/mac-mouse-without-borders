@@ -535,8 +535,9 @@ public final class InputController {
     public var rawHIDGain: Double = 1.5
 
     /// 是否允许原始位移源采纳内建指针设备（内置触控板）。
-    /// 默认 false：只认外接轨迹球/鼠标，避免手掌误触驱动远端光标。
-    public var rawHIDAcceptInternal = false
+    /// 默认 **true**：触控板跨屏后必须和鼠标一样能驱动远端。
+    /// 关掉 = 退回旧行为（只认外接轨迹球/鼠标），用于对照排查「手掌误触」类问题。
+    public var rawHIDAcceptInternal = true
     /// 进入远端时的落点。
     private var entryRemotePoint = CGPoint(x: 0, y: 32767)
     /// 从入口【沿进入方向】真正走进对端屏幕的距离（归一化单位 0..65535）。
@@ -638,6 +639,27 @@ public final class InputController {
         ProcessInfo.processInfo.environment["MWB_SCROLL_PROBE"] != nil
         || UserDefaults.standard.bool(forKey: "MWBScrollProbe")
     private var scrollProbeCount = 0
+
+    // MARK: - 触控板探针（临时诊断）
+    //
+    // 【要回答的问题】内建触控板推动光标时，`.cghidEventTap`（设备层）到底能不能看到
+    // `mouseMoved`？如果看不到，那么「鼠标能跨屏、触控板不能跨屏」就有唯一解释了：
+    // 触控板不是 HID 鼠标设备，它的指针 CGEvent 由 WindowServer 在**设备层之后**合成，
+    // 只出现在 `.cgSessionEventTap`（会话层）。
+    //
+    // 做法：额外挂一个会话层 tap，只数「移动事件」条数，与设备层计数并列打印。
+    // 滑 3 秒触控板，看两个数字谁涨。
+    //
+    // 开关：`defaults write com.laozhao.mwb.rawhid MWBMoveProbe -bool true`
+    private static let moveProbeEnabled =
+        ProcessInfo.processInfo.environment["MWB_MOVE_PROBE"] != nil
+        || UserDefaults.standard.bool(forKey: "MWBMoveProbe")
+    private let moveProbeLock = NSLock()
+    private var probeHIDMoves = 0
+    private var probeSesMoves = 0
+    private var probeSesScrolls = 0
+    private var probeSesTap: CFMachPort?
+    private var probeTimer: DispatchSourceTimer?
 
     /// 已转发给 Windows 但尚未抬起（DOWN 包发过、UP 包没发）的鼠标键集合。
     /// 离开远端/断开/退出时必须补发抬起，否则 Windows 会一直停在「左键按住」状态 ——
@@ -2178,7 +2200,7 @@ public final class InputController {
         }
         diag("[MWB] 原始位移配置：开关=\(useRawHIDSource ? "开" : "关")"
              + " 增益=\(String(format: "%.2f", rawHIDGain))"
-             + " 内建设备=\(rawHIDAcceptInternal ? "接受" : "排除")")
+             + " 内建触控板=\(rawHIDAcceptInternal ? "参与" : "排除")")
         stopCapture()
         captureEnabled = true
 
@@ -2290,6 +2312,8 @@ public final class InputController {
             } else {
                 self.diag("[MWB] 原始位移源=关（旧取数：delta → locΔ）")
             }
+            // 临时诊断：会话层 tap 对照（见 moveProbeEnabled 说明）
+            self.startMoveProbe(runLoop: rl ?? CFRunLoopGetCurrent())
             // 循环条件用代际号而非 Bool：stopCapture 自增代际号即可让本线程退出，
             // 不会被紧接着的 startCapture 重置回去（那正是旧实现的线程泄漏根因）。
             while self.captureGeneration == myGeneration {
@@ -2341,6 +2365,56 @@ public final class InputController {
         onCaptureStatus?(true, msg)
     }
 
+    // MARK: - 触控板诊断探针（临时）
+
+    /// 在会话层再挂一个只读 tap，数「移动事件」条数，与设备层对照。
+    /// 目的见 `moveProbeEnabled` 的注释。必须在该 RunLoop 所属线程上调用。
+    private func startMoveProbe(runLoop rl: CFRunLoop) {
+        guard Self.moveProbeEnabled, probeSesTap == nil else { return }
+
+        var mask: CGEventMask = 0
+        for t in [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                  .otherMouseDragged, .scrollWheel] {
+            mask |= CGEventMask(1) << CGEventMask(t.rawValue)
+        }
+        let cb: CGEventTapCallBack = { _, type, event, ref in
+            guard let ref else { return Unmanaged.passUnretained(event) }
+            let c = Unmanaged<InputController>.fromOpaque(ref).takeUnretainedValue()
+            c.moveProbeLock.lock()
+            if type == .scrollWheel { c.probeSesScrolls += 1 } else { c.probeSesMoves += 1 }
+            c.moveProbeLock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                        place: .headInsertEventTap,
+                                        options: .listenOnly,
+                                        eventsOfInterest: mask,
+                                        callback: cb,
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            diag("[探针] 会话层 tap 创建失败 —— 授权不足？")
+            return
+        }
+        probeSesTap = t
+        if let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0) {
+            CFRunLoopAddSource(rl, src, .commonModes)
+        }
+        CGEvent.tapEnable(tap: t, enable: true)
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "mwb.moveprobe"))
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.moveProbeLock.lock()
+            let h = self.probeHIDMoves, s = self.probeSesMoves, sc = self.probeSesScrolls
+            self.probeHIDMoves = 0; self.probeSesMoves = 0; self.probeSesScrolls = 0
+            self.moveProbeLock.unlock()
+            self.diag("[探针] 2s 内移动事件：设备层=\(h) 会话层=\(s) ｜ 滚轮事件：会话层=\(sc)")
+        }
+        timer.resume()
+        probeTimer = timer
+        diag("[探针] 移动事件双层对照已启动（设备层 cghid vs 会话层 cgSession）")
+    }
+
     /// 停止捕获（重新授权后调用 startCapture 可重试）。
     public func stopCapture() {
         // 必须恢复光标关联，否则退出后鼠标就再也推不动光标了。
@@ -2358,6 +2432,14 @@ public final class InputController {
             CGEvent.tapEnable(tap: t, enable: false)
             CFMachPortInvalidate(t)
         }
+        // 诊断探针也要一并收掉，否则重建捕获会叠出第二个会话层 tap。
+        probeTimer?.cancel()
+        probeTimer = nil
+        if let pt = probeSesTap {
+            CGEvent.tapEnable(tap: pt, enable: false)
+            CFMachPortInvalidate(pt)
+        }
+        probeSesTap = nil
         tap = nil
         runLoopSource = nil
         captureRunLoop = nil
@@ -2773,6 +2855,9 @@ public final class InputController {
     }
 
     private func handleMouseMoved(_ loc: CGPoint, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if Self.moveProbeEnabled {
+            moveProbeLock.lock(); probeHIDMoves += 1; moveProbeLock.unlock()
+        }
         if !isControllingRemote {
             // 位移尺度自检（只在本机自由移动时做 —— 此时 location 差分真实有效）。
             // 目的：分辨 delta 字段的单位是「屏幕逻辑点」还是「Retina 物理像素」。
